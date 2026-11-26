@@ -45,7 +45,7 @@ def deepl_translate(texts: list[str], **_kwargs: Any) -> list[str]:
     def parse(resp: requests.Response) -> list[str]:
         return [t["text"] for t in resp.json()["translations"]]
 
-    return call_with_retry("DeepL", do_request, parse)
+    return call_with_retry("DeepL", do_request, parse, limiter=ENGINES["deepl"].limiter)
 
 
 ENGINES["deepl"] = EngineConfig(
@@ -53,5 +53,4 @@ ENGINES["deepl"] = EngineConfig(
     translate=deepl_translate,
     char_limit=30_000,
     elem_limit=50,
-    delay=0,
 )

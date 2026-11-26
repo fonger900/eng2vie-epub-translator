@@ -5,8 +5,8 @@ from unittest.mock import patch
 import pytest
 
 from translator.config import Glossary
-from translator.engines.base import ENGINES
 from translator.engines.base import (
+    ENGINES,
     EngineConfig,
     build_prompt,
     extract_translations,
@@ -28,12 +28,11 @@ class TestEnginesRegistered:
         assert expected.issubset(ENGINES.keys())
 
     def test_each_config_has_required_fields(self):
-        for name, config in ENGINES.items():
+        for config in ENGINES.values():
             assert isinstance(config.name, str)
             assert callable(config.translate)
             assert isinstance(config.char_limit, int)
             assert isinstance(config.elem_limit, int)
-            assert isinstance(config.delay, (int, float))
 
 
 class TestBuildPrompt:
@@ -62,9 +61,7 @@ class TestTranslateTexts:
             seen.update(kwargs)
             return texts
 
-        cfg = EngineConfig(
-            name=engine, translate=fake, char_limit=100, elem_limit=10, delay=0
-        )
+        cfg = EngineConfig(name=engine, translate=fake, char_limit=100, elem_limit=10)
         with patch.dict(ENGINES, {engine: cfg}):
             translate_texts(engine, ["hello"], creativity=0.5)
 
@@ -77,9 +74,7 @@ class TestTranslateTexts:
             seen.update(kwargs)
             return texts
 
-        cfg = EngineConfig(
-            name="azure", translate=fake, char_limit=100, elem_limit=10, delay=0
-        )
+        cfg = EngineConfig(name="azure", translate=fake, char_limit=100, elem_limit=10)
         with patch.dict(ENGINES, {"azure": cfg}):
             translate_texts("azure", ["hello"], creativity=0.5)
 

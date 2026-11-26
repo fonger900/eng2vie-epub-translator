@@ -112,9 +112,8 @@ def test_call_with_retry_exhausts_attempts():
         side_effect=requests.exceptions.ConnectionError("Network error")
     )
 
-    with patch("time.sleep"):
-        with pytest.raises(requests.exceptions.ConnectionError):
-            call_with_retry("TestEngine", mock_request_fn, _parse_fn, max_attempts=2)
+    with patch("time.sleep"), pytest.raises(requests.exceptions.ConnectionError):
+        call_with_retry("TestEngine", mock_request_fn, _parse_fn, max_attempts=2)
 
     assert mock_request_fn.call_count == 2
 
@@ -134,6 +133,67 @@ def test_call_with_retry_exhausts_attempts_with_429():
         )
 
     assert result == ["Xin chào"]
+    assert mock_request_fn.call_count == 2
+
+
+def test_call_with_retry_on_503(monkeypatch):
+    """503 Service Unavailable should be retried (e.g. Gemini overload)."""
+    import translator.engines.base as base_mod
+
+    monkeypatch.setattr(base_mod, "_cancel_event", None)
+    server_error = Mock()
+    server_error.status_code = 503
+    server_error.headers = {}
+
+    success_resp = _make_success_resp()
+    mock_request_fn = Mock(side_effect=[server_error, success_resp])
+
+    with patch("time.sleep") as mock_sleep:
+        result = call_with_retry(
+            "TestEngine", mock_request_fn, _parse_fn, max_attempts=3
+        )
+
+    assert result == ["Xin chào"]
+    assert mock_request_fn.call_count == 2
+    mock_sleep.assert_called_once_with(5)
+
+
+def test_call_with_retry_503_honors_retry_after(monkeypatch):
+    """A Retry-After header on 5xx should control the wait."""
+    import translator.engines.base as base_mod
+
+    monkeypatch.setattr(base_mod, "_cancel_event", None)
+    server_error = Mock()
+    server_error.status_code = 503
+    server_error.headers = {"Retry-After": "7"}
+
+    success_resp = _make_success_resp()
+    mock_request_fn = Mock(side_effect=[server_error, success_resp])
+
+    with patch("time.sleep") as mock_sleep:
+        result = call_with_retry(
+            "TestEngine", mock_request_fn, _parse_fn, max_attempts=3
+        )
+
+    assert result == ["Xin chào"]
+    mock_sleep.assert_called_once_with(7)
+
+
+def test_call_with_retry_exhausts_5xx_attempts(monkeypatch):
+    """Persistent 5xx should raise after all attempts are used."""
+    import translator.engines.base as base_mod
+
+    monkeypatch.setattr(base_mod, "_cancel_event", None)
+    server_error = Mock()
+    server_error.status_code = 503
+    server_error.headers = {}
+    server_error.raise_for_status.side_effect = requests.exceptions.HTTPError("503")
+
+    mock_request_fn = Mock(return_value=server_error)
+
+    with patch("time.sleep"), pytest.raises(requests.exceptions.HTTPError):
+        call_with_retry("TestEngine", mock_request_fn, _parse_fn, max_attempts=2)
+
     assert mock_request_fn.call_count == 2
 
 

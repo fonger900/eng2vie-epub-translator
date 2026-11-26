@@ -2,21 +2,21 @@
 
 ## Overview
 
-`eng2vie-epub-translator` reads an EPUB, translates each chapter from English to Vietnamese via a configurable AI/cloud engine, and writes a new EPUB. The design is modular with clear separation of concerns across ~1,500 lines of source code.
+`eng2vie-epub-translator` reads an EPUB, translates each chapter from English to Vietnamese via a configurable AI/cloud engine, and writes a new EPUB.
 
 ## Directory Layout
 
 ```
 translator/
-├── __init__.py          # Public API re-exports (31 lines)
+├── __init__.py          # Public API re-exports
 ├── cli.py               # Argparse entry point, --version
-├── config.py            # TOML + env var config (dataclass model)
-├── epub_translator.py   # EPUB orchestration: read, thread pool, progress, write
+├── config.py            # Glossary loader + validation + dry-run scanner
+├── epub_translator.py   # EPUB orchestration: read, thread pool, progress, cache, write
 ├── html_translator.py   # HTML parse → extract text → batch → translate → reassemble
 ├── toc.py               # TOC link titles + nav document translation
 └── engines/
     ├── __init__.py      # Import all engines to trigger registration
-    ├── base.py          # Shared: HTTP session, EngineConfig, LLM_PROMPT, retry, registry
+    ├── base.py          # Shared: HTTP session, EngineConfig, LLM_PROMPT, OpenAI-compat helper, retry, registry
     ├── alibaba.py       # Alibaba DashScope (Qwen) engine
     ├── azure.py         # Azure Cognitive Translator engine
     ├── deepl.py         # DeepL engine
@@ -60,20 +60,19 @@ epub_translator.translate_epub()
 
 ## Module Responsibilities
 
-### `cli.py` (122 lines)
+### `cli.py`
 
 - Loads `.env` via `python-dotenv`
 - Uses hardcoded defaults (engine=auto, threads=4, creativity=None)
-- Parses `--items` ranges (e.g. `1-5,8`)
+- Parses `--items` and `--retranslate` ranges (e.g. `1-5,8`)
 - Resolves `auto` engine by checking env vars in a fixed priority order
-- `--glossary` / `-g` flag for character pronoun matrix
-- `--fresh` flag to ignore cache and translate everything
+- Supports `--glossary` / `-g`, `--prompt` / `-p`, `--fresh`, `--dry-run`, `--verbose`, `--rpm`, `--elem-limit`, `--chapter-timeout`
 - Calls `translate_epub()` with parsed args
 - Returns exit code 0
 
-### `config.py` (181 lines)
+### `config.py`
 
-Glossary loading only — no runtime config.
+Glossary loading, validation, and dry-run matching — no runtime config.
 
 Dataclasses: `CharacterEntry` (pronoun mapping, aliases, avoid list), `NarrativeEntry` (POV + narrator), `RelationshipEntry` (speaker→listener pair), `Glossary` (characters + relationships + terms).
 
@@ -81,13 +80,14 @@ Helpers: `_find_file()` (search .eng2vie-epub-translator/ + ~/.config/...), `_lo
 
 - `load_glossary(path=None)` — auto-detect or explicit path
 - `build_glossary_prompt(glossary)` — generate LLM prompt section for pronoun consistency
+- `validate_glossary(glossary)` / `scan_glossary_matches(glossary, chapter_texts)`
 
 Glossary auto-detection:
 1. Explicit `--glossary` path
 2. `./.eng2vie-epub-translator/glossary.toml`
 3. `~/.config/eng2vie-epub-translator/glossary.toml`
 
-### `epub_translator.py` (276 lines)
+### `epub_translator.py`
 
 - Reads EPUB with `ebooklib.read_epub()`
 - Adds `EpubNav` if missing (ebooklib writer bug workaround)
@@ -117,18 +117,19 @@ Glossary auto-detection:
 - Cache file: `{output}.cache.json` — JSON dict mapping item name → translated HTML
 - Written after each chapter completes (crash-safe resume)
 - **Persists** across runs — subsequent runs skip already-cached chapters
+- Cached chapters are validated on load; any chapter that still contains unchanged English prose is dropped and re-translated (repairs caches written by older versions)
 - `--fresh` flag bypasses cache, translates everything
 - `__toc__` key for TOC titles
 - Nav document cached under its item name
 
-### `html_translator.py` (167 lines)
+### `html_translator.py`
 
 Core HTML processing logic:
 
 **Translatable tags** (`TRANSLATE_TAGS`): `p`, `h1`-`h6`, `li`, `td`, `th`
 
 **Preserved blocks**:
-- Tags: `table`, `style`, `script` (entire subtree skipped)
+- Tags: `style`, `script` (entire subtree skipped)
 - Classes: `note`, `footnote` (entire subtree skipped, including ancestors)
 
 **Text extraction** (`_extract_text_with_emphasis`):
@@ -141,7 +142,8 @@ Core HTML processing logic:
 
 **Retry on failure** (`translate_batch`):
 - Recursive bisection: on API failure or count mismatch, split batch in half and retry each half
-- Single-element fallback: returns original text unchanged
+- Echo & mixed-language detection (`is_untranslated`, `has_english_dialogue_tag`): if the engine returns English or leftover English speech tags, only those elements are retried
+- If a single element still cannot be translated, raise `TranslationIncompleteError` — the chapter fails, is not cached, and is reported. Never fall back to silently keeping English text.
 - Runs after all official retries are exhausted (in-engine retry via `call_with_retry`)
 
 **HTML reassembly**:
@@ -149,16 +151,16 @@ Core HTML processing logic:
 - If cleaned text contains `<`, parsed as XML fragment for safe emphasis tag insertion
 - Otherwise inserted as plain `NavigableString`
 
-### `toc.py` (74 lines)
+### `toc.py`
 
 - Walks `book.toc` tree recursively to collect all link titles
 - Translates titles in bulk via engine
 - Caches under `__toc__` key
 - Also translates `EpubNav` document by flattening anchor text and passing through `translate_html`
 
-### `engines/base.py` (202 lines)
+### `engines/base.py`
 
-**`EngineConfig`**: Dataclass holding name, translate callable, char_limit, elem_limit, delay, and optional `RateLimiter`.
+**`EngineConfig`**: Dataclass holding name, translate callable, char_limit, elem_limit, and optional `RateLimiter`.
 
 **`ENGINES`**: Global `dict[str, EngineConfig]` — populated by each engine module at import time via side-effect registration.
 
@@ -171,16 +173,16 @@ Core HTML processing logic:
 **`extract_translations(raw_json)`**: Parses LLM JSON output with repair layers:
 1. Strip markdown code fences
 2. Standard `json.loads()`
-3. Repair unescaped control characters (DeepSeek quirk)
-4. `ast.literal_eval()` fallback
+3. Repair unescaped control characters
+4. `json_repair` fallback
 5. Accept list, or dict with `translations` key, or first list value found
 
 **`call_with_retry(engine_name, request_fn, parse_fn, max_attempts=7, limiter=None)`**: Generic HTTP retry loop:
 - **Proactive**: calls `limiter.wait()` before each request to stay under RPM limits
-- Retries on: `RequestException` (network), 429/403 (rate limit / quota), JSONDecodeError, ValueError
-- Does **not** retry on: 4xx (except 429/403)
-- Exponential backoff: `min(3 * 2^attempt, 60)` seconds
-- 429/403 uses `Retry-After` header when available
+- Retries on: `RequestException` (network), 429/403 (rate limit / quota), 408/425/5xx (transient server errors), JSONDecodeError, ValueError
+- Does **not** retry on: 4xx (except 408/425/429/403)
+- Exponential backoff: `min(3 * 2^attempt, 60)` seconds (5xx: `min(5 * 2^attempt, 120)`)
+- 429/403 and 5xx use `Retry-After` header when available
 - Detects quota exceeded keywords in response body (quota, billing, payment required)
 - Re-raises on final attempt exhaustion
 

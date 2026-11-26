@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import html as html_lib
 import re
-import time
 from collections.abc import Callable
 
 from bs4 import BeautifulSoup, Tag
 from bs4.element import NavigableString
 
 from .config import Glossary
-from .engines.base import EMPHASIS_TAGS, ENGINES
+from .engines.base import EMPHASIS_TAGS, ENGINES, EngineConfig, set_current_chapter_info
 
 # Tags whose text content should be translated
 TRANSLATE_TAGS = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "td", "th"}
@@ -28,11 +27,148 @@ PRESERVE_CLASSES = {"note", "footnote"}
 # Progress callback: (batch_number, total_batches, batch_chars)
 ProgressCallback = Callable[[int, int, int], None]
 
+
+class TranslationIncompleteError(RuntimeError):
+    """Raised when a passage could not be translated (after all retries).
+
+    A chapter that hits this error must not be cached: caching partial output
+    is what produces EPUBs with Vietnamese and English mixed together.
+    """
+
+
 # Matches any tag that isn't an emphasis tag — used to strip everything else
 # from the LLM's output.
 _STRIP_TAGS_RE = re.compile(
     rf"<(?!/?(?:{'|'.join(EMPHASIS_TAGS)})\b)[^>]+>", re.IGNORECASE
 )
+
+# Pre-compiled regex for emphasis tag splitting
+_EMPHASIS_RE = re.compile(r"(</?(?:em|strong|b|i)\s*/?>)")
+
+# HTML attributes whose values should be translated
+_ATTRS_TO_TRANSLATE = {"alt", "title", "placeholder", "aria-label"}
+
+# Tags whose translatable attributes are collected even outside text blocks
+_STANDALONE_ATTR_TAGS = {"img"}
+
+# HTML void elements — can't contain text, safe to preserve and re-append
+_VOID_ELEMENTS = {"img", "br", "hr", "input", "source", "track", "embed"}
+
+# Minimum prose size before the untranslated-output check kicks in. Short
+# headings, numbers, and proper names are routinely identical in both
+# languages and must not be treated as failures.
+_MIN_PROSE_ALPHA = 20
+_MIN_PROSE_WORDS = 3
+
+_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+# Common English speech tags. If one survives in the translated text, the
+# model has produced mixed-language output (e.g. `"Thôi đi, Mẹ," Jason said.`).
+_ENGLISH_DIALOGUE_TAG_RE = re.compile(
+    r"\b(?:said|says|asked|replied|answered|whispered|shouted|muttered|cried)\b",
+    re.IGNORECASE,
+)
+
+# A prose paragraph in English almost always contains at least one of these.
+# Requiring one avoids flagging standalone names/titles ("Jason Lycurgus
+# Compson") that are legitimately identical in the translation.
+_ENGLISH_FUNCTION_WORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "but",
+        "by",
+        "for",
+        "from",
+        "had",
+        "has",
+        "have",
+        "he",
+        "her",
+        "his",
+        "i",
+        "in",
+        "is",
+        "it",
+        "its",
+        "my",
+        "not",
+        "of",
+        "on",
+        "or",
+        "our",
+        "she",
+        "that",
+        "the",
+        "their",
+        "them",
+        "they",
+        "this",
+        "to",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "which",
+        "who",
+        "will",
+        "with",
+        "you",
+        "your",
+    }
+)
+
+
+def _normalise_for_compare(text: str) -> str:
+    """Strip HTML, normalise punctuation/quotes, and collapse whitespace."""
+    text = _HTML_TAG_RE.sub(" ", text)
+    text = html_lib.unescape(text)
+    for src, dst in (
+        ("\u2019", "'"),
+        ("\u2018", "'"),
+        ("\u201c", '"'),
+        ("\u201d", '"'),
+        ("\u2013", "-"),
+        ("\u2014", "-"),
+    ):
+        text = text.replace(src, dst)
+    text = re.sub(r"[^\w\s]", " ", text)
+    return " ".join(text.split()).strip().lower()
+
+
+def is_untranslated(original: str, translated: str) -> bool:
+    """Return True when *translated* is just the English source text."""
+    if not isinstance(original, str) or not isinstance(translated, str):
+        return False
+
+    orig = _normalise_for_compare(original)
+    trans = _normalise_for_compare(translated)
+    if not orig or not trans:
+        return False
+
+    alpha = sum(c.isalpha() for c in orig)
+    words = _WORD_RE.findall(orig)
+    if alpha < _MIN_PROSE_ALPHA or len(words) < _MIN_PROSE_WORDS:
+        return False
+    if not _ENGLISH_FUNCTION_WORDS.intersection(words):
+        return False
+
+    return orig == trans
+
+
+def has_english_dialogue_tag(text: str) -> bool:
+    """Return True when translated text still contains an English speech tag."""
+    if not isinstance(text, str):
+        return False
+    return bool(_ENGLISH_DIALOGUE_TAG_RE.search(text))
 
 
 def _should_preserve(
@@ -75,11 +211,7 @@ def count_translatable_chars(html_bytes: bytes) -> int:
 def _extract_text_with_emphasis(node: Tag) -> str:
     """Extract text content keeping only emphasis tags for translation.
 
-    e.g. ``<p>Hello <em>world</em> <span class="x">!</span></p>``
-         → ``"Hello <em>world</em> !"``
-
-    ``<br/>`` tags are preserved as ``\n`` so that line breaks in
-    headings and multi-line paragraphs are not lost before sending to the LLM.
+    ``<br/>`` tags are preserved as ``\\n`` so line breaks are not lost.
     """
     parts: list[str] = []
     for child in node.children:
@@ -96,11 +228,7 @@ def _extract_text_with_emphasis(node: Tag) -> str:
 
 
 def _collect_translatable_attributes(soup: BeautifulSoup, nodes: list[Tag]) -> list:
-    """Collect translatable attribute values from within text nodes.
-
-    Returns a list of (tag, attr_name, attr_value) tuples.
-    Skips attributes inside preserved blocks.
-    """
+    """Collect translatable attribute values from within text nodes and standalone tags."""
     results: list = []
     seen: set = set()
 
@@ -114,7 +242,6 @@ def _collect_translatable_attributes(soup: BeautifulSoup, nodes: list[Tag]) -> l
             if isinstance(value, str) and value.strip():
                 results.append((tag, attr, value.strip()))
 
-    # Scan within translatable nodes for child elements with attributes
     for node in nodes:
         for child in node.find_all():
             if not isinstance(child, Tag):
@@ -123,7 +250,6 @@ def _collect_translatable_attributes(soup: BeautifulSoup, nodes: list[Tag]) -> l
                 continue
             collect(child)
 
-    # Also scan standalone attribute-bearing tags at document level
     for tag_name in _STANDALONE_ATTR_TAGS:
         for tag_elem in soup.find_all(tag_name):
             if not isinstance(tag_elem, Tag):
@@ -135,25 +261,16 @@ def _collect_translatable_attributes(soup: BeautifulSoup, nodes: list[Tag]) -> l
     return results
 
 
-def _flatten_texts(parts: list[str]) -> str:
-    """Join text parts, stripping empty strings."""
-    return " ".join(part.strip() for part in parts if part.strip())
-
-
 def _clean_translated(raw: str) -> str:
     """Sanitise the LLM's output: keep only known emphasis tags, strip the rest."""
     return _STRIP_TAGS_RE.sub("", raw.strip()).strip()
 
 
-# Pre-compiled regex for emphasis tag splitting
-_EMPHASIS_RE = re.compile(r"(</?(?:em|strong|b|i)\s*/?>)")
-
-# HTML attributes whose values should be translated
-_ATTRS_TO_TRANSLATE = {"alt", "title", "placeholder", "aria-label"}
-
-# Tags whose translatable attributes are collected even outside text blocks
-# (e.g., standalone img tags at body level often have meaningful alt text)
-_STANDALONE_ATTR_TAGS = {"img"}
+def _is_bad_translation(source: str, output: object) -> bool:
+    """Return True when *output* is missing, still English, or mixed-language."""
+    if not isinstance(output, str) or not output.strip():
+        return True
+    return is_untranslated(source, output) or has_english_dialogue_tag(output)
 
 
 def translate_html(
@@ -163,41 +280,27 @@ def translate_html(
     progress_cb: ProgressCallback | None = None,
     glossary: Glossary | None = None,
     extra_prompt: str = "",
-    cached_soup: BeautifulSoup | None = None,
-    cached_nodes: list[Tag] | None = None,
-    cached_attrs: list | None = None,
-    quality_threshold: int = 80,
+    engine_config: EngineConfig | None = None,
 ) -> tuple[bytes, int]:
     """Translate all translatable text nodes in *html_bytes*.
 
     Returns ``(translated_html_bytes, total_char_count)``.
-
-    If *cached_soup*/*cached_nodes*/*cached_attrs* are provided from
-    _scan_chapters pre-parsing, skips redundant BeautifulSoup parsing.
     """
-    cfg = ENGINES[engine]
-    if cached_soup is not None and cached_nodes is not None:
-        soup = cached_soup
-        nodes = cached_nodes
-        attrs = cached_attrs if cached_attrs is not None else []
-    else:
-        soup = BeautifulSoup(html_bytes, "lxml-xml")
-        nodes = _get_translatable_nodes(soup)
-        attrs = _collect_translatable_attributes(soup, nodes)
+    cfg = engine_config or ENGINES[engine]
+    soup = BeautifulSoup(html_bytes, "lxml-xml")
+    nodes = _get_translatable_nodes(soup)
+    attrs = _collect_translatable_attributes(soup, nodes)
     if not nodes and not attrs:
         return html_bytes, 0
 
-    # Extract each element as simplified text + collect attribute values
     texts: list[str] = [_extract_text_with_emphasis(node) for node in nodes]
     attr_texts = [val for _, _, val in attrs]
     char_count = sum(len(t) for t in texts) + sum(len(t) for t in attr_texts)
 
-    # Combine text and attribute values into a single list for batching.
-    # Track sources so we can write back to the right place.
     all_texts = texts + attr_texts
-    node_sources = [("node", i) for i in range(len(nodes))]
-    attr_sources = [("attr", i) for i in range(len(attrs))]
-    all_sources = node_sources + attr_sources
+    all_sources = [("node", i) for i in range(len(nodes))] + [
+        ("attr", i) for i in range(len(attrs))
+    ]
 
     # ── Pre-compute batches ────────────────────────────────────────────────────
     batches: list[list[str]] = []
@@ -223,7 +326,11 @@ def translate_html(
     total_batches = len(batches)
 
     # ── Translate each batch ──────────────────────────────────────────────────
-    def translate_batch(batch_texts: list[str], _retried: bool = False) -> list[str]:
+    def translate_batch(
+        batch_texts: list[str],
+        _retried: bool = False,
+        _quality_retried: bool = False,
+    ) -> list[str]:
         try:
             result = cfg.translate(
                 batch_texts,
@@ -232,33 +339,44 @@ def translate_html(
                 extra_prompt=extra_prompt,
             )
             if len(result) == len(batch_texts):
-                return result
-            # Mismatched count — call_with_retry doesn't catch this (it's not
-            # an HTTP/parse error), so retry once at the SAME size before
-            # falling back to split. A single dropped/extra array item is
-            # often a one-off glitch; splitting immediately turns it into a
-            # cascade of extra API calls that each resend the full glossary
-            # and system prompt.
+                untranslated = [
+                    i
+                    for i, (source, output) in enumerate(zip(batch_texts, result))
+                    if _is_bad_translation(source, output)
+                ]
+                if not untranslated:
+                    return result
+                if len(batch_texts) == 1:
+                    if not _quality_retried:
+                        return translate_batch(batch_texts, _quality_retried=True)
+                    raise TranslationIncompleteError(
+                        f"engine returned an empty or untranslated passage: "
+                        f"{batch_texts[0][:100]!r}"
+                    )
+                # Keep the good translations and retry only the bad items.
+                fixed = list(result)
+                for idx in untranslated:
+                    fixed[idx] = translate_batch([batch_texts[idx]])[0]
+                return fixed
             if not _retried and len(batch_texts) > 1:
-                return translate_batch(batch_texts, _retried=True)
+                return translate_batch(
+                    batch_texts, _retried=True, _quality_retried=_quality_retried
+                )
+        except TranslationIncompleteError:
+            raise
         except Exception:  # noqa: BLE001, S110 - exhausted retries, split below
-            # Already exhausted call_with_retry's internal retries — split.
             pass
 
         if len(batch_texts) == 1:
-            # Single element failed — return original text as fallback
-            return [_flatten_texts(batch_texts)]
+            raise TranslationIncompleteError(
+                f"could not translate passage: {batch_texts[0][:100]!r}"
+            )
         mid = len(batch_texts) // 2
         return translate_batch(batch_texts[:mid]) + translate_batch(batch_texts[mid:])
 
     translated_all: list[str] = []
     translated_sources: list = []
     for i, (batch, src_batch) in enumerate(zip(batches, source_batches)):
-        if cfg.delay and i > 0:
-            time.sleep(cfg.delay)
-        # Update chapter context with batch info for retry messages
-        from .engines.base import set_current_chapter_info
-
         if total_batches > 1:
             set_current_chapter_info(f"batch {i + 1}/{total_batches}")
         translated = translate_batch(batch)
@@ -267,56 +385,16 @@ def translate_html(
         if progress_cb:
             progress_cb(i + 1, total_batches, sum(len(t) for t in batch))
 
-    # ── Quality refinement pass ────────────────────────────────────────────
-    if quality_threshold > 0:
-        from .refiner import refine_texts
+    # ── Write back: nodes & attributes ────────────────────────────────────────
+    for trans, (kind, idx) in zip(translated_all, translated_sources):
+        if kind == "attr":
+            tag, attr_name, _ = attrs[idx]
+            tag[attr_name] = trans
+            continue
 
-        node_originals = [
-            texts[j] for j, src in enumerate(all_sources) if src[0] == "node"
-        ]
-        node_translated = [
-            translated_all[j]
-            for j, src in enumerate(translated_sources)
-            if src[0] == "node"
-        ]
-        if node_originals:
-            issues_log: dict[int, list[str]] = {}
-            refined = refine_texts(
-                node_originals,
-                node_translated,
-                cfg,
-                threshold=quality_threshold,
-                creativity=creativity,
-                glossary=glossary,
-                extra_prompt=extra_prompt,
-                issues_log=issues_log,
-            )
-            # Put refined node translations back
-            node_refined: dict[int, str] = dict(enumerate(refined))
-            for j in range(len(translated_all)):
-                if translated_sources[j][0] == "node":
-                    node_idx = translated_sources[j][1]
-                    translated_all[j] = node_refined[node_idx]
-
-    # ── Write back: separate node and attribute translations ────────────────
-    # HTML void elements — can't contain text, safe to preserve and re-append
-    _VOID_ELEMENTS = {"img", "br", "hr", "input", "source", "track", "embed"}
-
-    node_translations: dict[int, str] = {}
-    attr_translations: dict[int, str] = {}
-    for trans, src in zip(translated_all, translated_sources):
-        kind, idx = src
-        if kind == "node":
-            node_translations[idx] = trans
-        elif kind == "attr":
-            attr_translations[idx] = trans
-
-    for node_idx, translated in node_translations.items():
-        node = nodes[node_idx]
-        cleaned = _clean_translated(translated)
+        node = nodes[idx]
+        cleaned = _clean_translated(trans)
         # Only preserve void elements and elements with translatable attrs.
-        # Other child elements (span, div, a, etc.) had their text
-        # extracted and translated already — don't re-append.
         preserved_children = [
             child
             for child in node.children
@@ -329,7 +407,6 @@ def translate_html(
         ]
         node.clear()
         if "<" in cleaned:
-            # HTML-escape text segments so literal <, >, & don't break XML parsing
             parts = _EMPHASIS_RE.split(cleaned)
             for j in range(0, len(parts), 2):
                 parts[j] = html_lib.escape(parts[j], quote=False)
@@ -340,13 +417,7 @@ def translate_html(
                 node.append(child)
         else:
             node.append(NavigableString(cleaned))
-        # Re-append preserved children (e.g. img tags whose alt was translated)
         for child in preserved_children:
             node.append(child)
-
-    # ── Write back: attribute values ────────────────────────────────────────
-    for attr_idx, translated in attr_translations.items():
-        tag, attr_name, _ = attrs[attr_idx]
-        tag[attr_name] = translated
 
     return soup.encode("utf-8"), char_count

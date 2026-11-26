@@ -9,12 +9,9 @@ import requests
 from .base import (
     ENGINES,
     EngineConfig,
-    RateLimiter,
     call_with_retry,
     http_session,
 )
-
-_azure_limiter = RateLimiter(rpm=10)
 
 
 def azure_translate(texts: list[str], **_kwargs: Any) -> list[str]:
@@ -25,7 +22,6 @@ def azure_translate(texts: list[str], **_kwargs: Any) -> list[str]:
     region = os.environ.get("AZURE_TRANSLATOR_REGION", "global")
 
     def do_request():
-        _azure_limiter.wait()
         return http_session.post(
             "https://api.cognitive.microsofttranslator.com/translate",
             params={"api-version": "3.0", "from": "en", "to": "vi"},
@@ -42,7 +38,9 @@ def azure_translate(texts: list[str], **_kwargs: Any) -> list[str]:
     def parse(resp: requests.Response) -> list[str]:
         return [r["translations"][0]["text"] for r in resp.json()]
 
-    return call_with_retry("Azure", do_request, parse, max_attempts=8)
+    return call_with_retry(
+        "Azure", do_request, parse, max_attempts=8, limiter=ENGINES["azure"].limiter
+    )
 
 
 ENGINES["azure"] = EngineConfig(
@@ -50,5 +48,4 @@ ENGINES["azure"] = EngineConfig(
     translate=azure_translate,
     char_limit=40_000,
     elem_limit=100,
-    delay=0,
 )

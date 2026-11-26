@@ -25,7 +25,6 @@ def mock_engine_config(mock_translate):
         translate=mock_translate,
         char_limit=10_000,
         elem_limit=50,
-        delay=0,
     )
 
 

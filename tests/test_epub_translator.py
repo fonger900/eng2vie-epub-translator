@@ -3,12 +3,18 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from translator.epub_translator import _short_name, get_spine_items, translate_epub
 from translator.engines.base import ENGINES, EngineConfig
+from translator.epub_translator import (
+    _cached_chapter_is_complete,
+    _short_name,
+    get_spine_items,
+    translate_epub,
+)
 
 
 class TestShortName:
@@ -70,6 +76,39 @@ class TestGetSpineItems:
         assert get_spine_items(book) == []
 
 
+class TestCachedChapterValidation:
+    """Cached chapters with English leftovers must be re-translated."""
+
+    SOURCE: ClassVar[list[str]] = [
+        "This is a full English sentence that should be translated."
+    ]
+
+    def test_fully_translated_cache_is_valid(self):
+        cached = (
+            "<html><body><p>Đây là một câu tiếng Anh cần được dịch.</p></body></html>"
+        )
+        assert _cached_chapter_is_complete(self.SOURCE, cached)
+
+    def test_english_leftover_invalidates_cache(self):
+        cached = (
+            "<html><body><p>This is a full English sentence that should be "
+            "translated.</p></body></html>"
+        )
+        assert not _cached_chapter_is_complete(self.SOURCE, cached)
+
+    def test_mixed_language_tag_invalidates_cache(self):
+        cached = '<html><body><p>"Đây là câu tiếng Việt," Jason said.</p></body></html>'
+        assert not _cached_chapter_is_complete(self.SOURCE, cached)
+
+    def test_missing_node_invalidates_cache(self):
+        assert not _cached_chapter_is_complete(
+            self.SOURCE, "<html><body></body></html>"
+        )
+
+    def test_broken_html_invalidates_cache(self):
+        assert not _cached_chapter_is_complete(self.SOURCE, "<html><body><p>")
+
+
 class TestTranslateEpub:
     """translate_epub with mocked book and engine."""
 
@@ -102,7 +141,7 @@ class TestTranslateEpub:
             return [f"VI: {t}" for t in texts]
 
         engine_cfg = EngineConfig(
-            name="test", translate=translate, char_limit=10_000, elem_limit=50, delay=0
+            name="test", translate=translate, char_limit=10_000, elem_limit=50
         )
 
         with (
@@ -179,7 +218,6 @@ class TestTranslateEpub:
             translate=flaky_translate,
             char_limit=10_000,
             elem_limit=50,
-            delay=0,
         )
 
         # Build fresh mocks with known content
@@ -197,7 +235,7 @@ class TestTranslateEpub:
         ch2.get_content.return_value = b"<p>World</p>"
         book.get_items_of_type.return_value = [ch1, ch2]
 
-        engines_patch = patch.dict(ENGINES, dict(test=cfg))
+        engines_patch = patch.dict(ENGINES, {"test": cfg})
 
         with (
             patch("translator.epub_translator.epub.read_epub", return_value=book),
@@ -213,6 +251,22 @@ class TestTranslateEpub:
         cache = json.loads(cache_path.read_text())
         assert "ch01" in cache
         assert "VI: Hello" in cache["ch01"]
+
+    def test_toc_failure_does_not_abort_chapters(self, mock_all):
+        """A failed TOC request should not stop chapter translation."""
+        input_path, output_path = mock_all
+
+        with patch(
+            "translator.epub_translator.translate_toc_and_nav",
+            side_effect=RuntimeError("503 Service Unavailable"),
+        ):
+            translate_epub(input_path, output_path, engine="test", threads=1)
+
+        cache_path = Path(output_path + ".cache.json")
+        assert cache_path.exists()
+        cache = json.loads(cache_path.read_text())
+        assert "OEBPS/ch01.xhtml" in cache
+        assert "OEBPS/ch02.xhtml" in cache
 
     def test_large_chapters_processed_first(self, mock_all):
         """Jobs should be sorted by char_count descending for optimal parallelism."""

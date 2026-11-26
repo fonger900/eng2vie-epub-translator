@@ -140,7 +140,7 @@ Defaults are built into the CLI:
 - `--threads 4` — concurrent translation threads
 - `--creativity` — LLM temperature (engine defaults if not set)
 
-No config file needed. Use CLI flags or environment variables (`translator_ENGINE`, `translator_THREADS`, `translator_CREATIVITY`).
+No config file needed — use CLI flags, and put API keys in `.env` (or environment variables).
 
 ### Glossary (pronoun matrix + terminology)
 
@@ -227,6 +227,7 @@ injected last and overrides conflicting book-level prompt rules.
 Each translated chapter is cached in `{output}.cache.json` with atomic writes:
 
 - **Normal run**: Uses cache to skip already-translated chapters — re-run the same command to resume.
+- **Partial-output repair**: Cached chapters are checked before reuse; if a chapter still contains English prose (from an old interrupted/rate-limited run), it is re-translated automatically.
 - **EPUB hash check**: Warns if the source EPUB changed since cache was created.
 - **Corruption recovery**: Corrupted cache files are detected and replaced automatically.
 - **Fresh run**: `--fresh` ignores the cache and translates everything from scratch.
@@ -242,6 +243,9 @@ Each translated chapter is cached in `{output}.cache.json` with atomic writes:
 - **LLM engines may hallucinate or invent content** at high creativity values. Stick to `--creativity 0.3-0.8` for faithful translation.
 - **Very large chapters** (30K+ chars) may hit API token limits especially with glossary + extra prompt. Split the EPUB into smaller sections or use `--chapter-timeout` to skip problematic chapters.
 - **Free tier rate limits**: Gemini free tier limits at 15 RPM. Use `--dry-run` to preview batch count and estimated minimum runtime.
+- **Failed chapters stay English**: if a chapter cannot be translated after all retries, it is reported, left in English, and **not cached** — re-run the same command to retry it. The tool never silently caches a half-English chapter.
+- **Mixed-language output is retried**: a leftover English speech tag (e.g. `Jason said`) triggers a retry; if it persists, the chapter fails and is not cached.
+- **TOC/nav failures don't abort the run**: if the TOC or nav document cannot be translated after retries, chapter translation continues. The TOC/nav is reported as partial and not cached; re-run the same command to retry it.
 
 ## License
 

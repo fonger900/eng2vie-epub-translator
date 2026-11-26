@@ -5,12 +5,14 @@ import threading
 import time
 from unittest.mock import patch
 
-
 from translator.engines.base import RateLimiter
-from translator.epub_translator import _load_cache, _save_cache, _CACHE_HASH_KEY
-from translator.html_translator import count_translatable_chars
+from translator.epub_translator import _CACHE_HASH_KEY, _load_cache, _save_cache
+from translator.html_translator import (
+    count_translatable_chars,
+    has_english_dialogue_tag,
+    is_untranslated,
+)
 from translator.toc import _is_toc_candidate, _toc_href_to_relative
-
 
 # ── _load_cache ──────────────────────────────────────────────────────────────
 
@@ -160,6 +162,48 @@ class TestSaveCache:
         assert not tmp_file.exists()
 
 
+# ── is_untranslated ──────────────────────────────────────────────────────────
+
+
+class TestIsUntranslated:
+    def test_exact_echo_is_detected(self):
+        source = "This is a full English sentence that should be translated."
+        assert is_untranslated(source, source)
+
+    def test_punctuation_only_change_is_detected(self):
+        source = "This is a full English sentence that should be translated."
+        changed = "This is a full English sentence that should be translated!"
+        assert is_untranslated(source, changed)
+
+    def test_vietnamese_translation_is_accepted(self):
+        source = "This is a full English sentence that should be translated."
+        assert not is_untranslated(source, "Đây là một câu tiếng Anh cần được dịch.")
+
+    def test_short_heading_is_not_flagged(self):
+        assert not is_untranslated("Chapter One", "Chapter One")
+        assert not is_untranslated("17.1", "17.1")
+        assert not is_untranslated("Oxford.", "Oxford.")
+
+    def test_proper_names_inside_translation_are_accepted(self):
+        source = "Quentin and Caddy Compson lived in Jefferson, Mississippi."
+        translated = "Quentin và Caddy Compson sống ở Jefferson, Mississippi."
+        assert not is_untranslated(source, translated)
+
+
+class TestEnglishDialogueTag:
+    def test_mixed_language_attribution_is_detected(self):
+        assert has_english_dialogue_tag('"Thôi đi, Mẹ," Jason said.')
+
+    def test_translated_attribution_is_accepted(self):
+        assert not has_english_dialogue_tag('"Thôi đi, Mẹ," Jason nói.')
+
+    def test_english_name_alone_is_not_flagged(self):
+        assert not has_english_dialogue_tag("Quentin và Caddy ở Jefferson.")
+
+    def test_speech_tags_are_case_insensitive(self):
+        assert has_english_dialogue_tag("Jason SAID nothing.")
+
+
 # ── RateLimiter ───────────────────────────────────────────────────────────────
 
 
@@ -194,7 +238,7 @@ class TestRateLimiter:
                 elapsed = time.monotonic() - t0
                 with lock:
                     results.append(elapsed)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - collect any worker failure
                 errors.append(e)
 
         threads = [threading.Thread(target=worker) for _ in range(5)]

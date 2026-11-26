@@ -201,6 +201,7 @@ class TestRebuildTocLinks:
 
     def test_skips_epub_nav_items(self):
         from ebooklib import epub
+
         from translator.toc import rebuild_toc_links
 
         book = MagicMock()

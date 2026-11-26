@@ -311,6 +311,5 @@ ENGINES["gemini"] = EngineConfig(
     translate=gemini_translate,
     char_limit=10_000,
     elem_limit=50,
-    delay=0,
     limiter=RateLimiter(rpm=15),
 )

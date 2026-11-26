@@ -103,9 +103,11 @@ class TestOpenRouterRequest:
     def test_invalid_reasoning_rejected(self, clean_env, monkeypatch):
         monkeypatch.setenv("OPENROUTER_REASONING", "maximum")
 
-        with patch.object(openrouter.http_session, "post") as post:
-            with pytest.raises(ValueError, match="OPENROUTER_REASONING"):
-                openrouter.openrouter_translate(["Hello"])
+        with (
+            patch.object(openrouter.http_session, "post") as post,
+            pytest.raises(ValueError, match="OPENROUTER_REASONING"),
+        ):
+            openrouter.openrouter_translate(["Hello"])
 
         post.assert_not_called()
 

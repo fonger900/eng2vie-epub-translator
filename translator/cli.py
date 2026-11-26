@@ -39,6 +39,20 @@ def resolve_engine(engine: str) -> str:
     raise RuntimeError(f"No translation API key found. Set one of: {all_keys}.")
 
 
+def _parse_item_range(spec: str | None) -> set[int] | None:
+    """Parse a comma/hyphen spine index spec like '1,3-5,8' into a set."""
+    if not spec:
+        return None
+    items: set[int] = set()
+    for part in spec.split(","):
+        if "-" in part:
+            a, b = part.split("-", 1)
+            items.update(range(int(a), int(b) + 1))
+        else:
+            items.add(int(part))
+    return items
+
+
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
 
@@ -147,25 +161,8 @@ def main(argv: list[str] | None = None) -> int:
 
     out = args.output or args.input.replace(".epub", "_vi.epub")
 
-    only: set[int] | None = None
-    if args.items:
-        only = set()
-        for part in args.items.split(","):
-            if "-" in part:
-                a, b = part.split("-", 1)
-                only.update(range(int(a), int(b) + 1))
-            else:
-                only.add(int(part))
-
-    retranslate: set[int] | None = None
-    if args.retranslate:
-        retranslate = set()
-        for part in args.retranslate.split(","):
-            if "-" in part:
-                a, b = part.split("-", 1)
-                retranslate.update(range(int(a), int(b) + 1))
-            else:
-                retranslate.add(int(part))
+    only = _parse_item_range(args.items)
+    retranslate = _parse_item_range(args.retranslate)
 
     engine = resolve_engine(args.engine)
 

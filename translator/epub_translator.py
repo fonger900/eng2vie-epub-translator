@@ -11,9 +11,11 @@ import sys
 import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from bs4 import BeautifulSoup
 from ebooklib import ITEM_DOCUMENT, epub
 from rich.console import Console
 from rich.progress import (
@@ -29,12 +31,22 @@ from rich.progress import (
 
 from .config import Glossary, load_glossary, scan_glossary_matches, validate_glossary
 from .engines.base import (
+    ENGINES,
+    EngineConfig,
+    RateLimiter,
     request_cancel,
     reset_cancel_event,
     set_current_chapter,
     set_verbose,
 )
-from .html_translator import translate_html
+from .html_translator import (
+    _collect_translatable_attributes,
+    _extract_text_with_emphasis,
+    _get_translatable_nodes,
+    has_english_dialogue_tag,
+    is_untranslated,
+    translate_html,
+)
 from .toc import rebuild_toc_links, translate_toc_and_nav
 
 console = Console()
@@ -82,7 +94,20 @@ def get_spine_items(book: epub.EpubBook) -> list[epub.EpubItem]:
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 
-def _load_cache(cache_path: Path, input_path: str, fresh: bool) -> dict[str, str]:
+def _compute_epub_hash(input_path: str) -> str | None:
+    """Return MD5 hex digest of *input_path* if it exists."""
+    epub_path = Path(input_path)
+    return (
+        hashlib.md5(epub_path.read_bytes()).hexdigest() if epub_path.exists() else None
+    )
+
+
+def _load_cache(
+    cache_path: Path,
+    input_path: str,
+    fresh: bool,
+    epub_hash: str | None = None,
+) -> dict[str, str]:
     """Load and validate the translation cache.
 
     Validates JSON integrity and checks that the cache matches the current EPUB.
@@ -104,32 +129,54 @@ def _load_cache(cache_path: Path, input_path: str, fresh: bool) -> dict[str, str
         return {}
 
     # Check EPUB hash to detect changed source files
-    epub_path = Path(input_path)
-    epub_hash = (
-        hashlib.md5(epub_path.read_bytes()).hexdigest() if epub_path.exists() else None
+    current_hash = (
+        epub_hash if epub_hash is not None else _compute_epub_hash(input_path)
     )
     cached_hash = data.pop(_CACHE_HASH_KEY, None)
-    if cached_hash and cached_hash != epub_hash:
+    if cached_hash and cached_hash != current_hash:
         console.print(
             "[yellow]Warning:[/yellow] EPUB has changed since cache was created. "
             "Use [bold]--fresh[/bold] to re-translate from scratch."
         )
-        # Keep using the cache but warn — user may still want partial reuse
 
     return data
 
 
-def _save_cache(cache_path: Path, cache: dict[str, str], input_path: str) -> None:
-    """Save cache with EPUB integrity hash. Uses atomic write to prevent
-    corruption from crashes mid-save."""
-    epub_path = Path(input_path)
-    if epub_path.exists():
-        epub_hash = hashlib.md5(epub_path.read_bytes()).hexdigest()
-        cache[_CACHE_HASH_KEY] = epub_hash
+def _save_cache(
+    cache_path: Path,
+    cache: dict[str, str],
+    input_path: str,
+    epub_hash: str | None = None,
+) -> None:
+    """Save cache with EPUB integrity hash using an atomic write."""
+    current_hash = (
+        epub_hash if epub_hash is not None else _compute_epub_hash(input_path)
+    )
+    if current_hash is not None:
+        cache[_CACHE_HASH_KEY] = current_hash
     tmp_path = cache_path.with_suffix(cache_path.suffix + ".tmp")
     tmp_path.write_text(json.dumps(cache, ensure_ascii=False))
     os.replace(tmp_path, cache_path)
     cache.pop(_CACHE_HASH_KEY, None)
+
+
+def _cached_chapter_is_complete(source_texts: list[str], cached_html: str) -> bool:
+    """Check that a cached chapter really is translated."""
+    try:
+        cached_soup = BeautifulSoup(cached_html, "lxml-xml")
+    except Exception:  # noqa: BLE001 - broken cache content, treat as invalid
+        return False
+    cached_nodes = _get_translatable_nodes(cached_soup)
+    if len(cached_nodes) != len(source_texts):
+        return False
+
+    for source_text, cached_node in zip(source_texts, cached_nodes):
+        cached_text = _extract_text_with_emphasis(cached_node)
+        if is_untranslated(source_text, cached_text):
+            return False
+        if has_english_dialogue_tag(cached_text):
+            return False
+    return True
 
 
 def _scan_chapters(
@@ -138,34 +185,33 @@ def _scan_chapters(
     fresh: bool,
     retranslate: set[int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Scan chapters to pre-calculate metrics and cache statuses.
-
-    Also pre-parses each chapter's HTML and caches the parsed soup/nodes/attrs
-    so translate_html can skip re-parsing later.
-    """
-    from bs4 import BeautifulSoup
-
-    from .html_translator import (
-        _collect_translatable_attributes,
-        _extract_text_with_emphasis,
-        _get_translatable_nodes,
-    )
-
+    """Scan chapters to pre-calculate metrics and cache statuses."""
     jobs = []
+    invalid_cached = 0
     for i, item in work_items:
         name = item.get_name()
         content = item.get_content()
 
-        # Parse once; cache the parsed data for later reuse by translate_html
         soup = BeautifulSoup(content, "lxml-xml")
         nodes = _get_translatable_nodes(soup)
         attrs = _collect_translatable_attributes(soup, nodes)
-        char_count = sum(len(_extract_text_with_emphasis(n)) for n in nodes)
+        node_texts = [_extract_text_with_emphasis(n) for n in nodes]
+        char_count = sum(len(t) for t in node_texts)
         char_count += sum(len(val) for _, _, val in attrs)
         elem_count = len(nodes) + len(attrs)
 
         is_retranslate = bool(retranslate and i in retranslate)
         is_cached = name in cache and not fresh and not is_retranslate
+
+        cached_content = cache.get(name) if is_cached else None
+        if is_cached and (
+            not isinstance(cached_content, str)
+            or not _cached_chapter_is_complete(node_texts, cached_content)
+        ):
+            cache.pop(name, None)
+            is_cached = False
+            cached_content = None
+            invalid_cached += 1
 
         jobs.append(
             {
@@ -175,11 +221,13 @@ def _scan_chapters(
                 "char_count": char_count,
                 "elem_count": elem_count,
                 "is_cached": is_cached,
-                "cached_content": cache.get(name) if is_cached else None,
-                "_soup": soup,
-                "_nodes": nodes,
-                "_attrs": attrs,
+                "cached_content": cached_content,
             }
+        )
+    if invalid_cached:
+        console.print(
+            f"[yellow]Warning:[/yellow] {invalid_cached} cached chapter(s) "
+            "contain untranslated text — re-translating them."
         )
     return jobs
 
@@ -192,7 +240,7 @@ def _print_book_info(
     glossary: Glossary | None = None,
     extra_prompt: str = "",
 ) -> None:
-    """Print book summary metrics and accurate cost layout[cite: 2]."""
+    """Print book summary metrics and estimated cost."""
     total_chars = sum(j["char_count"] for j in jobs)
     cached_chars = sum(j["char_count"] for j in jobs if j["is_cached"])
     pending_chapters = [j["char_count"] for j in jobs if not j["is_cached"]]
@@ -293,8 +341,9 @@ def _print_results(
     total_chars: int,
     cached_chars: int,
     failed: list[tuple[str, str]],
+    untranslated: list[str] | None = None,
 ) -> None:
-    """Print final summary, cost, and failure details[cite: 3]."""
+    """Print final summary, cost, and failure details."""
     if engine == "gemini":
         from .engines.gemini import actual_gemini_cost, get_gemini_stats
 
@@ -331,11 +380,27 @@ def _print_results(
                 f"  |  Split: {input_pct:.0f}% in / {100 - input_pct:.0f}% out"
             )
 
+    status = (
+        "[bold yellow]⚠ Partial[/bold yellow]"
+        if untranslated
+        else "[bold green]✓ Done[/bold green]"
+    )
     console.print(
-        f"[bold green]✓ Done[/bold green] → {output_path}  "
+        f"{status} → {output_path}  "
         f"([dim]{total_chars:,} chars translated ({total_chars // 4:,} tokens)[/dim], "
         f"[dim]{cached_chars:,} cached[/dim])"
     )
+
+    if untranslated:
+        console.print(
+            f"\n[yellow]{len(untranslated)} chapter(s) still contain English[/yellow]"
+            " (interrupted or failed). Re-run the same command to finish them —"
+            " completed chapters are reused from the cache."
+        )
+        for name in untranslated[:5]:
+            console.print(f"  [yellow]•[/yellow] {_short_name(name)}")
+        if len(untranslated) > 5:
+            console.print(f"  [dim]... and {len(untranslated) - 5} more[/dim]")
 
     if failed:
         # Categorize failures for targeted recovery advice
@@ -436,22 +501,25 @@ def translate_epub(
     """Translate *input_path* from English to Vietnamese and write *output_path*."""
     set_verbose(verbose)
     reset_cancel_event()
-    if rpm is not None:
-        from .engines.base import ENGINES, RateLimiter
 
-        if engine in ENGINES:
-            ENGINES[engine].limiter = RateLimiter(rpm=rpm)
+    engine_cfg: EngineConfig | None = None
+    if (rpm is not None or elem_limit is not None) and engine in ENGINES:
+        overrides: dict[str, Any] = {}
+        if rpm is not None:
+            overrides["limiter"] = RateLimiter(rpm=rpm)
             if verbose:
                 console.print(f"[dim]Rate limit: {rpm} RPM[/dim]")
-    if elem_limit is not None:
-        from .engines.base import ENGINES
-
-        if engine in ENGINES:
-            ENGINES[engine].elem_limit = elem_limit
+        if elem_limit is not None:
+            overrides["elem_limit"] = elem_limit
             if verbose:
                 console.print(f"[dim]Elem limit: {elem_limit}[/dim]")
+        engine_cfg = replace(ENGINES[engine], **overrides)
+
+    epub_hash = _compute_epub_hash(input_path)
     cache_path = Path(output_path + ".cache.json")
-    cache: dict[str, str] = _load_cache(cache_path, input_path, fresh)
+    cache: dict[str, str] = _load_cache(
+        cache_path, input_path, fresh, epub_hash=epub_hash
+    )
 
     if engine == "gemini":
         from .engines.gemini import reset_gemini_usage
@@ -516,42 +584,19 @@ def translate_epub(
     )
 
     if dry_run:
-        # Cost estimate (repeated here for clarity, also in book info above)
         pending_chapters = [j["char_count"] for j in jobs if not j["is_cached"]]
-        pending_elems = [j["elem_count"] for j in jobs if not j["is_cached"]]
         total_pending = sum(pending_chapters)
-        if engine == "gemini" and total_pending > 0:
-            from .engines.base import build_prompt
-            from .engines.gemini import estimate_gemini_cost
-
-            prompt_chars = len(build_prompt(glossary, extra_prompt))
-            est = estimate_gemini_cost(
-                pending_chapters, prompt_chars=prompt_chars, elem_counts=pending_elems
-            )
-            console.print(
-                f"\n[bold]Estimated cost:[/bold] ${est:.4f}"
-                f" ([dim]{total_pending:,} pending chars[/dim])"
-            )
-        elif total_pending > 0:
-            console.print(
-                f"\n[bold]Pending:[/bold] {total_pending:,} chars across"
-                f" {len(pending_chapters)} chapter(s)"
-            )
-        else:
+        if total_pending == 0:
             total_cached = sum(j["char_count"] for j in jobs if j["is_cached"])
             console.print(
                 f"\n[bold green]All {total_cached:,} chars cached[/bold green]"
-                f" — no translation needed."
+                " — no translation needed."
             )
         if glossary and not glossary.is_empty():
-            # Extract plain text from each chapter for scanning
-            from bs4 import BeautifulSoup
-
-            chapter_texts = []
-            for job in jobs:
-                soup = BeautifulSoup(job["item"].get_content(), "xml")
-                chapter_texts.append(soup.get_text())
-
+            chapter_texts = [
+                BeautifulSoup(job["item"].get_content(), "xml").get_text()
+                for job in jobs
+            ]
             matches = scan_glossary_matches(glossary, chapter_texts)
             if matches:
                 console.print("\n[bold]Glossary match stats:[/bold]")
@@ -592,6 +637,8 @@ def translate_epub(
     cached_chars = 0
     total_chars_lock = threading.Lock()
     cache_lock = threading.Lock()
+    completed_lock = threading.Lock()
+    completed_names: set[str] = set()
 
     progress, toc_task, overall_task, worker_tasks, worker_lock, free_workers = (
         _setup_progress(threads)
@@ -609,6 +656,8 @@ def translate_epub(
             with total_chars_lock:
                 total_chars += job["char_count"]
                 cached_chars += job["char_count"]
+            with completed_lock:
+                completed_names.add(name)
             return
 
         with worker_lock:
@@ -643,24 +692,22 @@ def translate_epub(
                 progress_cb=on_progress,
                 glossary=glossary,
                 extra_prompt=extra_prompt,
-                cached_soup=job.get("_soup"),
-                cached_nodes=job.get("_nodes"),
-                cached_attrs=job.get("_attrs"),
+                engine_config=engine_cfg,
             )
         except Exception as e:
+            raise RuntimeError(f"{name}: {e}") from e
+        finally:
             progress.update(worker_tasks[wid], visible=False)
             with worker_lock:
                 free_workers.append(wid)
-            raise RuntimeError(f"{name}: {e}") from e
 
         progress.update(overall_task, advance=1)
         with cache_lock:
             cache[name] = translated.decode("utf-8")
-            _save_cache(cache_path, cache, input_path)
+            _save_cache(cache_path, cache, input_path, epub_hash=epub_hash)
+        with completed_lock:
+            completed_names.add(name)
         item.set_content(translated)
-        progress.update(worker_tasks[wid], visible=False)
-        with worker_lock:
-            free_workers.append(wid)
 
     def restore_skipped(_i: int, item: epub.EpubItem) -> None:
         with cache_lock:
@@ -669,70 +716,75 @@ def translate_epub(
             item.set_content(cached_content.encode("utf-8"))
 
     failed: list[tuple[str, str]] = []
+    toc_failed = False
     executor: ThreadPoolExecutor | None = None
     try:
         with progress:
             set_current_chapter("TOC")
-            translate_toc_and_nav(
-                book,
-                engine,
-                cache,
-                creativity=creativity,
-                glossary=glossary,
-                extra_prompt=extra_prompt,
-            )
-            _save_cache(cache_path, cache, input_path)
+            try:
+                translate_toc_and_nav(
+                    book,
+                    engine,
+                    cache,
+                    creativity=creativity,
+                    glossary=glossary,
+                    extra_prompt=extra_prompt,
+                    engine_config=engine_cfg,
+                )
+                _save_cache(cache_path, cache, input_path, epub_hash=epub_hash)
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:  # noqa: BLE001 - TOC failure must not abort chapters
+                toc_failed = True
+                progress.console.print(
+                    f"\n[yellow]⚠ TOC/nav translation failed: {e}[/yellow]\n"
+                    "[yellow]TOC/nav may be partially or fully untranslated and "
+                    "is not cached. Chapters will still be translated; re-run "
+                    "to retry the TOC/nav.[/yellow]"
+                )
             progress.update(toc_task, advance=1, visible=False)
 
-            if threads > 1:
-                executor = ThreadPoolExecutor(max_workers=threads)
-                future_map = {
-                    executor.submit(process_chapter, job): job["name"] for job in jobs
-                }
-                for i, item in enumerate(items, 1):
-                    if only_chapters and i not in only_chapters:
-                        restore_skipped(i, item)
-                for future in as_completed(future_map):
-                    name = future_map[future]
-                    try:
-                        future.result(timeout=chapter_timeout)
-                    except KeyboardInterrupt:
-                        raise
-                    except TimeoutError:
-                        failed.append((name, f"timed out after {chapter_timeout}s"))
-                    except Exception as e:  # noqa: BLE001 - record any chapter failure
-                        failed.append((name, str(e)))
-            else:
-                single_executor = ThreadPoolExecutor(max_workers=1)
-                for job in jobs:
-                    try:
-                        single_executor.submit(process_chapter, job).result(
-                            timeout=chapter_timeout
-                        )
-                    except KeyboardInterrupt:
-                        raise
-                    except TimeoutError:
-                        failed.append(
-                            (job["name"], f"timed out after {chapter_timeout}s")
-                        )
-                    except Exception as e:  # noqa: BLE001 - record any chapter failure
-                        failed.append((job["name"], str(e)))
-                for i, item in enumerate(items, 1):
-                    if only_chapters and i not in only_chapters:
-                        restore_skipped(i, item)
+            executor = ThreadPoolExecutor(max_workers=threads)
+            future_map = {
+                executor.submit(process_chapter, job): job["name"] for job in jobs
+            }
+            for i, item in enumerate(items, 1):
+                if only_chapters and i not in only_chapters:
+                    restore_skipped(i, item)
+            for future in as_completed(future_map):
+                name = future_map[future]
+                try:
+                    future.result(timeout=chapter_timeout)
+                except KeyboardInterrupt:
+                    raise
+                except TimeoutError:
+                    failed.append((name, f"timed out after {chapter_timeout}s"))
+                except Exception as e:  # noqa: BLE001 - record any chapter failure
+                    failed.append((name, str(e)))
+            executor.shutdown(wait=True)
     except KeyboardInterrupt:
         console.print("\n[yellow]Cancelled by user[/yellow]")
         request_cancel()
         # Suppress subsequent Ctrl+C during cleanup to prevent
         # ThreadPoolExecutor atexit traceback on shutdown.
         signal.signal(signal.SIGINT, lambda *_: None)
-        if threads > 1 and executor is not None:
+        if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)
         console.print("[dim]Saving partial progress...[/dim]")
 
     rebuild_toc_links(book)
     epub.write_epub(output_path, book)
     _repack_epub(output_path)
-    _save_cache(cache_path, cache, input_path)
+    _save_cache(cache_path, cache, input_path, epub_hash=epub_hash)
 
-    _print_results(output_path, engine, total_chars, cached_chars, failed)
+    untranslated = [job["name"] for job in jobs if job["name"] not in completed_names]
+    if toc_failed:
+        untranslated.insert(0, "TOC")
+    _print_results(
+        output_path,
+        engine,
+        total_chars,
+        cached_chars,
+        failed,
+        untranslated=untranslated,
+    )

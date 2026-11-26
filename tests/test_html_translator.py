@@ -26,7 +26,9 @@ class TestWithRealEpub:
         html_bytes = _get_sample_chapter_html()
 
         def cap_texts(texts, **_kwargs):
-            return [f"VI: {t[:50]}..." if len(t) > 50 else f"VI: {t}" for t in texts]
+            # Placeholder Vietnamese text: do not echo English speech tags,
+            # which the mixed-language guard would correctly reject.
+            return [f"VI: đoạn {i + 1}" for i, _ in enumerate(texts)]
 
         mock_engine_config.translate = cap_texts
         result, char_count = translate_html(html_bytes, "test")

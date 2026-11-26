@@ -8,7 +8,7 @@ from bs4 import BeautifulSoup
 from ebooklib import epub
 
 from .config import Glossary
-from .engines.base import ENGINES
+from .engines.base import ENGINES, EngineConfig
 from .html_translator import translate_html
 
 _TOC_KEY = "__toc__"
@@ -21,6 +21,7 @@ def translate_toc_and_nav(
     creativity: float | None = None,
     glossary: Glossary | None = None,
     extra_prompt: str = "",
+    engine_config: EngineConfig | None = None,
 ) -> None:
     """Translate TOC link titles and the EPUB nav document in-place.
 
@@ -52,7 +53,8 @@ def translate_toc_and_nav(
                 pass
 
         if titles:  # Not cached — translate via API
-            translated_titles = ENGINES[engine].translate(
+            cfg = engine_config or ENGINES[engine]
+            translated_titles = cfg.translate(
                 titles,
                 creativity=creativity,
                 glossary=glossary,
@@ -81,6 +83,7 @@ def translate_toc_and_nav(
             creativity=creativity,
             glossary=glossary,
             extra_prompt=extra_prompt,
+            engine_config=engine_config,
         )
         cache[nav_name] = translated_html.decode("utf-8")
         item.set_content(translated_html)

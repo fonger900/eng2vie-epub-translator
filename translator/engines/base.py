@@ -10,14 +10,13 @@ Shared infrastructure for all translation engines:
 
 from __future__ import annotations
 
-import ast
 import json
 import re
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -126,13 +125,11 @@ class EngineConfig:
     translate: Callable[..., list[str]]
     char_limit: int
     elem_limit: int
-    delay: float
     limiter: RateLimiter | None = None
 
     def __post_init__(self) -> None:
-        if self.limiter is None and self.delay <= 0:
+        if self.limiter is None:
             # Default 10 RPM — safe for free tiers
-            # Gemini free: 15 RPM, DeepSeek free: ~10 RPM
             self.limiter = RateLimiter(rpm=10)
 
 
@@ -167,39 +164,13 @@ LLM_PROMPT = (
     "words or phrases. Do not add, remove, or change any other HTML tags, and do "
     "not wrap the translation in a paragraph or block tag.\n"
     "- Return a JSON object with a single key 'translations' containing the array of "
-    "translated strings in the exact same order.\n\n"
+    "translated strings in the exact same order.\n"
+    "- The input array contains N paragraphs. Return exactly N translations, one per "
+    "paragraph. Never merge two paragraphs into one translation or split one paragraph "
+    "into two, even when a paragraph is a short fragment or a single word.\n\n"
 )
 
 # ── Shared utilities ───────────────────────────────────────────────────────────
-
-
-def _repair_truncated_json(text: str) -> str:
-    """Attempt to close unclosed JSON brackets/braces in truncated output."""
-    # Count unclosed brackets/braces and append closing characters.
-    stack: list[str] = []
-    in_string = False
-    escape = False
-    for ch in text:
-        if escape:
-            escape = False
-            continue
-        if ch == "\\" and in_string:
-            escape = True
-            continue
-        if ch == '"':
-            in_string = not in_string
-            continue
-        if in_string:
-            continue
-        if ch in "{[":
-            stack.append("}" if ch == "{" else "]")
-        elif ch in "}]" and stack and stack[-1] == ch:
-            stack.pop()
-    # Close any unclosed strings then close brackets/braces in reverse order.
-    if in_string:
-        text += '"'
-    text += "".join(reversed(stack))
-    return text
 
 
 def extract_translations(raw_json: str) -> list[str]:
@@ -214,8 +185,7 @@ def extract_translations(raw_json: str) -> list[str]:
     try:
         data = json.loads(raw_json)
     except json.JSONDecodeError:
-        # DeepSeek sometimes emits raw control characters (literal newlines/tabs)
-        # inside JSON string values instead of escaping them.
+        # Some providers emit raw control characters inside JSON string values.
         repaired = re.sub(
             r"(?<!\\)[\x00-\x1f]",
             lambda m: {"\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(m.group(0), ""),
@@ -224,24 +194,12 @@ def extract_translations(raw_json: str) -> list[str]:
         try:
             data = json.loads(repaired)
         except json.JSONDecodeError:
-            # Try json_repair (handles missing commas, trailing commas,
-            # unescaped chars, truncation, etc.)
             try:
                 from json_repair import repair_json
 
                 data = json.loads(repair_json(repaired))
-            except Exception:  # noqa: BLE001 - fall through to the next repair strategy
-                # Last resort: try to close truncated JSON, then ast.literal_eval
-                try:
-                    repaired2 = _repair_truncated_json(repaired)
-                    data = json.loads(repaired2)
-                except json.JSONDecodeError:
-                    try:
-                        data = ast.literal_eval(raw_json)
-                    except Exception as e:
-                        raise ValueError(
-                            f"All JSON repair strategies failed: {e}"
-                        ) from e
+            except Exception as e:
+                raise ValueError(f"Failed to parse JSON translations: {e}") from e
 
     if isinstance(data, list):
         return data
@@ -363,6 +321,34 @@ def call_with_retry(
                 time.sleep(wait)
             continue
 
+        if resp.status_code in (408, 425, 500, 502, 503, 504):
+            # Transient server/network-side failures: retry with backoff.
+            # 503 is common on Gemini when a model is briefly overloaded.
+            retry_after = resp.headers.get("Retry-After")
+            try:
+                wait = int(retry_after) if retry_after else 5 * 2**attempt
+            except (TypeError, ValueError):
+                wait = 5 * 2**attempt
+            wait = min(wait, 120)
+            print(
+                f"\n    [{_ctx()}] Server error {resp.status_code} ({label}), "
+                f"retrying in {wait}s...",
+                end=" ",
+                flush=True,
+            )
+            if attempt == max_attempts - 1:
+                resp.raise_for_status()
+                raise RuntimeError(
+                    f"[{_ctx()}] server error {resp.status_code} after "
+                    f"{max_attempts} attempts"
+                )
+            if _cancel_event:
+                if _cancel_event.wait(timeout=wait):
+                    raise KeyboardInterrupt("Translation cancelled by user")
+            else:
+                time.sleep(wait)
+            continue
+
         if 400 <= resp.status_code < 500 and resp.status_code != 429:
             # 4xx (except 429) = bad request, retrying won't help
             body = (resp.text or "") or (
@@ -408,6 +394,66 @@ def build_prompt(glossary: Glossary | None = None, extra_prompt: str = "") -> st
     if glossary:
         prompt += build_glossary_prompt(glossary)
     return prompt
+
+
+def openai_compat_translate(
+    engine_label: str,
+    registry_key: str,
+    endpoint_url: str,
+    api_key: str,
+    model: str,
+    texts: list[str],
+    *,
+    creativity: float | None = None,
+    default_creativity: float = 0.4,
+    max_tokens: int = 8192,
+    glossary: Glossary | None = None,
+    extra_prompt: str = "",
+    extra_headers: dict[str, str] | None = None,
+    extra_payload: dict[str, Any] | None = None,
+    parse_fn: Callable[[requests.Response], list[str]] | None = None,
+) -> list[str]:
+    """Shared translation helper for OpenAI-compatible chat completions APIs."""
+    temperature = default_creativity if creativity is None else creativity
+    prompt = build_prompt(glossary, extra_prompt) + json.dumps(
+        {"texts": texts}, ensure_ascii=False
+    )
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "response_format": {"type": "json_object"},
+    }
+    if extra_payload:
+        payload.update(extra_payload)
+
+    def do_request() -> requests.Response:
+        return http_session.post(
+            endpoint_url,
+            headers=headers,
+            json=payload,
+            timeout=120,
+        )
+
+    def default_parse(resp: requests.Response) -> list[str]:
+        raw = resp.json()["choices"][0]["message"]["content"]
+        return extract_translations(raw)
+
+    return call_with_retry(
+        engine_label,
+        do_request,
+        parse_fn or default_parse,
+        limiter=ENGINES[registry_key].limiter,
+    )
 
 
 def translate_texts(

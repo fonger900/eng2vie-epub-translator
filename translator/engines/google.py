@@ -50,7 +50,9 @@ def google_translate(texts: list[str], **_kwargs: Any) -> list[str]:
             )
         return [t["translatedText"] for t in data["data"]["translations"]]
 
-    return call_with_retry("Google", do_request, parse)
+    return call_with_retry(
+        "Google", do_request, parse, limiter=ENGINES["google"].limiter
+    )
 
 
 ENGINES["google"] = EngineConfig(
@@ -58,5 +60,4 @@ ENGINES["google"] = EngineConfig(
     translate=google_translate,
     char_limit=30_000,
     elem_limit=100,
-    delay=0,
 )

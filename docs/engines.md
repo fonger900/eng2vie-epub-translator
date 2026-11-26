@@ -14,9 +14,9 @@ from .azure import azure_translate
 ENGINES["gemini"] = EngineConfig(
     name="gemini",
     translate=gemini_translate,
-    char_limit=20_000,
+    char_limit=10_000,
     elem_limit=50,
-    delay=0,
+    limiter=RateLimiter(rpm=15),
 )
 ```
 
@@ -34,7 +34,6 @@ The `ENGINES` dict (defined in `base.py`) is the single registry. Adding a new e
 | `translate` | Callable `(texts: list[str], creativity: float \| None = None, glossary: Glossary \| None = None) -> list[str]` |
 | `char_limit` | Max characters per API batch |
 | `elem_limit` | Max elements per API batch |
-| `delay` | Seconds to sleep between batches (legacy, prefer `limiter`) |
 | `limiter` | `RateLimiter` instance — proactive RPM throttling (default: 10 RPM) |
 
 ### Choosing Limits
@@ -47,7 +46,7 @@ The `ENGINES` dict (defined in `base.py`) is the single registry. Adding a new e
 
 ### LLM-based (Gemini, DeepSeek, Alibaba, OpenRouter)
 
-Send a system prompt (`LLM_PROMPT`) plus the texts as a JSON payload. Expect a JSON response with a `translations` array.
+Send a system prompt (`LLM_PROMPT`) plus the texts as a JSON payload. Expect a JSON response with a `translations` array. DeepSeek, Alibaba, and OpenRouter share `openai_compat_translate()` in `base.py`.
 
 ```
 request:  LLM_PROMPT + json.dumps({"texts": [...texts...]})
@@ -58,11 +57,7 @@ All LLM engines use `call_with_retry` from `base.py` for automatic retry with ex
 
 ### HTTP Translation API (Azure, Google Cloud Translation, DeepL)
 
-Send texts as POST body fields. Response structure varies by provider.
-
-- **Azure**: uses own inline retry (8 attempts) + shared `call_with_retry` limiter
-- **Google Cloud Translation**: **no retry**
-- **DeepL**: **no retry**
+Send texts as POST body fields. Response structure varies by provider. All three use `call_with_retry` and `ENGINES[name].limiter` for retry + proactive rate limiting.
 
 ## Adding a New Engine
 
@@ -71,28 +66,31 @@ Send texts as POST body fields. Response structure varies by provider.
 ```python
 """My custom translation engine."""
 import os
-from .base import ENGINES, EngineConfig, RateLimiter, http_session
+from .base import ENGINES, EngineConfig, RateLimiter, call_with_retry, http_session
 
 def my_translate(texts: list[str], **_kwargs) -> list[str]:
     key = os.environ.get("MY_ENGINE_KEY")
     if not key:
         raise RuntimeError("MY_ENGINE_KEY not found")
 
-    resp = http_session.post(
-        "https://api.example.com/translate",
-        headers={"Authorization": f"Bearer {key}"},
-        json={"text": texts, "source": "en", "target": "vi"},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    return [item["translated_text"] for item in resp.json()["translations"]]
+    def do_request():
+        return http_session.post(
+            "https://api.example.com/translate",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"text": texts, "source": "en", "target": "vi"},
+            timeout=30,
+        )
+
+    def parse(resp):
+        return [item["translated_text"] for item in resp.json()["translations"]]
+
+    return call_with_retry("MyEngine", do_request, parse, limiter=ENGINES["my_engine"].limiter)
 
 ENGINES["my_engine"] = EngineConfig(
     name="my_engine",
     translate=my_translate,
     char_limit=10_000,
     elem_limit=50,
-    delay=0,
     limiter=RateLimiter(rpm=30),  # adjust based on API tier
 )
 ```
