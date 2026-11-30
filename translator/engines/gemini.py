@@ -18,6 +18,8 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import requests
@@ -30,6 +32,7 @@ from .base import (
     call_with_retry,
     extract_translations,
     http_session,
+    is_cancelled,
 )
 
 if TYPE_CHECKING:
@@ -49,9 +52,12 @@ _GEMINI_PRICING: dict[str, tuple[float, float]] = {
     "gemini-3.1-flash": (0.15, 0.60),
     "gemini-3-flash": (0.50, 3.00),
     "gemini-3.5-flash": (1.50, 9.00),
-    # Pro
+    "gemini-3.8-flash": (0.75, 3.75),
+    # Pro / Gemini 4
     "gemini-2.5-pro": (1.25, 10.00),
     "gemini-3.1-pro": (2.00, 12.00),
+    "gemini-4-hydrogen": (1.50, 7.50),
+    "gemini-4-argon": (2.00, 10.00),
 }
 
 # ── Thread-safe token counters ─────────────────────────────────────────────────
@@ -118,6 +124,7 @@ def reset_gemini_usage() -> None:
 
 def _resolve_pricing(model: str) -> tuple[float, float]:
     """Resolve (input_price, output_price) for a model string."""
+    model = model.removeprefix("models/")
     if model in _GEMINI_PRICING:
         return _GEMINI_PRICING[model]
     for prefix in sorted(_GEMINI_PRICING, key=len, reverse=True):
@@ -131,6 +138,7 @@ def estimate_gemini_cost(
     model: str | None = None,
     prompt_chars: int = 0,
     elem_counts: int | list[int] | None = None,
+    batch: bool = False,
 ) -> float:
     """Estimate USD cost for translating English text to Vietnamese.
 
@@ -144,7 +152,7 @@ def estimate_gemini_cost(
     binds first, so omitting this can undercount batches (and thus the
     per-batch system-prompt overhead) for chapters with many short elements.
     """
-    model = model or os.environ.get("GEMINI_MODEL") or _DEFAULT_MODEL
+    model = (model or _get_model()).removeprefix("models/")
     input_price, output_price = _resolve_pricing(model)
 
     chapters = [chars] if isinstance(chars, int) else chars
@@ -188,15 +196,16 @@ def estimate_gemini_cost(
         total_output_tokens / 1_000_000
     ) * output_price
 
-    return cost
+    return cost * 0.5 if batch else cost
 
 
-def actual_gemini_cost(model: str | None = None) -> float:
+def actual_gemini_cost(model: str | None = None, batch: bool = False) -> float:
     """Calculate actual USD cost from accumulated token usage."""
-    model = model or os.environ.get("GEMINI_MODEL") or _DEFAULT_MODEL
+    model = (model or _get_model()).removeprefix("models/")
     input_price, output_price = _resolve_pricing(model)
     prompt, output = get_gemini_usage()
-    return (prompt / 1_000_000) * input_price + (output / 1_000_000) * output_price
+    cost = (prompt / 1_000_000) * input_price + (output / 1_000_000) * output_price
+    return cost * 0.5 if batch else cost
 
 
 # ── Safety settings ────────────────────────────────────────────────────────────
@@ -239,21 +248,42 @@ def _thinking_config(model: str) -> dict[str, Any] | None:
     return None
 
 
-# ── Main translate function ────────────────────────────────────────────────────
+# ── Request/response helpers ──────────────────────────────────────────────────
+
+_GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+_MAX_INLINE_BATCH_BYTES = 19 * 1024 * 1024  # Gemini inline batch limit is 20 MB
+_BATCH_TERMINAL_FAILURE_STATES = {
+    "JOB_STATE_FAILED",
+    "FAILED",
+    "JOB_STATE_CANCELLED",
+    "CANCELLED",
+    "JOB_STATE_EXPIRED",
+    "EXPIRED",
+}
+_BATCH_SUCCESS_STATES = {"JOB_STATE_SUCCEEDED", "SUCCEEDED"}
 
 
-def gemini_translate(
-    texts: list[str],
-    creativity: float | None = None,
-    glossary: Glossary | None = None,
-    extra_prompt: str = "",
-) -> list[str]:
+def _get_api_key() -> str:
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
         raise RuntimeError("GEMINI_API_KEY not found in environment")
+    return key
 
-    model = os.environ.get("GEMINI_MODEL") or _DEFAULT_MODEL
 
+def _get_model() -> str:
+    raw = (os.environ.get("GEMINI_MODEL") or _DEFAULT_MODEL).strip()
+    return raw.removeprefix("models/")
+
+
+def build_gemini_request_body(
+    texts: list[str],
+    model: str | None = None,
+    creativity: float | None = None,
+    glossary: Glossary | None = None,
+    extra_prompt: str = "",
+) -> dict[str, Any]:
+    """Build a Gemini generateContent request body for a batch of texts."""
+    model = model or _get_model()
     generation_config: dict[str, Any] = {"responseMimeType": "application/json"}
     if thinking := _thinking_config(model):
         generation_config["thinkingConfig"] = thinking
@@ -265,45 +295,234 @@ def gemini_translate(
     prompt = build_prompt(glossary, extra_prompt) + json.dumps(
         {"texts": texts}, ensure_ascii=False
     )
-    prompt_len = len(prompt)
+    return {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": generation_config,
+        "safetySettings": _SAFETY_SETTINGS,
+    }
+
+
+def _parse_generate_response(body: dict[str, Any]) -> list[str]:
+    """Extract translated strings from a single Gemini generateContent body."""
+    if "error" in body:
+        raise ValueError(f"Gemini API error: {body['error']}")
+    if "candidates" not in body or not body["candidates"]:
+        finish_reason = None
+        if "promptFeedback" in body:
+            finish_reason = body["promptFeedback"].get("blockReason")
+        raise ValueError(f"Gemini returned no candidates (blocked? {finish_reason})")
+    candidate = body["candidates"][0]
+    if "finishReason" in candidate and candidate["finishReason"] != "STOP":
+        raise ValueError(
+            f"Gemini finish reason: {candidate['finishReason']} "
+            "(may indicate truncation — try increasing GEMINI_MAX_TOKENS)"
+        )
+    _accumulate_usage(body)
+    raw = candidate["content"]["parts"][0]["text"]
+    return extract_translations(raw)
+
+
+# ── Main translate function ────────────────────────────────────────────────────
+
+
+def gemini_translate(
+    texts: list[str],
+    creativity: float | None = None,
+    glossary: Glossary | None = None,
+    extra_prompt: str = "",
+) -> list[str]:
+    key = _get_api_key()
+    model = _get_model()
+    body = build_gemini_request_body(
+        texts,
+        model=model,
+        creativity=creativity,
+        glossary=glossary,
+        extra_prompt=extra_prompt,
+    )
+    prompt_len = len(body["contents"][0]["parts"][0]["text"])
 
     def do_request():
         _track_api_call(prompt_len)
         return http_session.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:generateContent?key={key}",
-            json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": generation_config,
-                "safetySettings": _SAFETY_SETTINGS,
-            },
+            f"{_GEMINI_API_BASE}/models/{model}:generateContent?key={key}",
+            json=body,
             timeout=int(os.environ.get("GEMINI_TIMEOUT", "120")),
         )
 
     def parse(resp: requests.Response) -> list[str]:
-        body = resp.json()
-        if "error" in body:
-            raise ValueError(f"Gemini API error: {body['error']}")
-        if "candidates" not in body or not body["candidates"]:
-            finish_reason = None
-            if "promptFeedback" in body:
-                finish_reason = body["promptFeedback"].get("blockReason")
-            raise ValueError(
-                f"Gemini returned no candidates (blocked? {finish_reason})"
-            )
-        candidate = body["candidates"][0]
-        if "finishReason" in candidate and candidate["finishReason"] != "STOP":
-            raise ValueError(
-                f"Gemini finish reason: {candidate['finishReason']} "
-                f"(may indicate truncation — try increasing GEMINI_MAX_TOKENS)"
-            )
-        _accumulate_usage(body)
-        raw = candidate["content"]["parts"][0]["text"]
-        return extract_translations(raw)
+        return _parse_generate_response(resp.json())
 
     return call_with_retry(
         "Gemini", do_request, parse, limiter=ENGINES["gemini"].limiter
     )
+
+
+# ── Batch API (async 50% discount) ─────────────────────────────────────────────
+
+
+def submit_gemini_batch(
+    requests_list: list[tuple[str, dict[str, Any]]],
+    display_name: str = "eng2vie-epub-translator",
+    model: str | None = None,
+) -> str:
+    """Submit an inline Gemini Batch API job and return its resource name."""
+    key = _get_api_key()
+    model = (model or _get_model()).removeprefix("models/")
+
+    payload = {
+        "batch": {
+            "displayName": display_name,
+            "inputConfig": {
+                "requests": {
+                    "requests": [
+                        {"request": req, "metadata": {"key": req_key}}
+                        for req_key, req in requests_list
+                    ]
+                }
+            },
+        }
+    }
+    encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if len(encoded) > _MAX_INLINE_BATCH_BYTES:
+        mb = len(encoded) / (1024 * 1024)
+        raise RuntimeError(
+            f"Batch payload is {mb:.1f} MB, exceeding Gemini's 20 MB inline limit. "
+            "Translate fewer chapters at once with --items."
+        )
+
+    for req_key, req in requests_list:
+        _track_api_call(len(req["contents"][0]["parts"][0]["text"]))
+
+    resp = http_session.post(
+        f"{_GEMINI_API_BASE}/models/{model}:batchGenerateContent",
+        headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+        data=encoded,
+        timeout=int(os.environ.get("GEMINI_TIMEOUT", "120")),
+    )
+    if not resp.ok:
+        raise requests.exceptions.HTTPError(
+            f"Gemini batch {resp.status_code}: {resp.text[:1000]}",
+            response=resp,
+        )
+    data = resp.json()
+    name = data.get("name")
+    if not name:
+        raise RuntimeError(f"Gemini batch response missing job name: {data}")
+    return str(name)
+
+
+def get_gemini_batch(batch_name: str) -> dict[str, Any]:
+    """Fetch current status and output of a Gemini Batch API job."""
+    key = _get_api_key()
+    resp = http_session.get(
+        f"{_GEMINI_API_BASE}/{batch_name.lstrip('/')}",
+        headers={"x-goog-api-key": key},
+        timeout=int(os.environ.get("GEMINI_TIMEOUT", "120")),
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _extract_batch_state(job_data: dict[str, Any]) -> str:
+    metadata = job_data.get("metadata")
+    if isinstance(metadata, dict) and metadata.get("state"):
+        return str(metadata["state"])
+    return str(job_data.get("state", ""))
+
+
+def _extract_inlined_responses(job_data: dict[str, Any]) -> list[dict[str, Any]]:
+    for container_key in ("response", "output"):
+        container = job_data.get(container_key)
+        if not isinstance(container, dict):
+            continue
+        inlined = container.get("inlinedResponses")
+        if isinstance(inlined, dict):
+            for list_key in ("inlinedResponses", "responses"):
+                items = inlined.get(list_key)
+                if isinstance(items, list):
+                    return items
+    return []
+
+
+def wait_for_gemini_batch(
+    batch_name: str,
+    poll_interval: int = 30,
+    on_status: Callable[[str, float], None] | None = None,
+) -> dict[str, Any]:
+    """Poll a Gemini Batch job until it succeeds or fails."""
+    t0 = time.monotonic()
+    while True:
+        if is_cancelled():
+            raise KeyboardInterrupt("Translation cancelled by user")
+
+        try:
+            job_data = get_gemini_batch(batch_name)
+        except requests.exceptions.RequestException:
+            # Transient polling error; wait and try again next interval.
+            job_data = {}
+
+        if job_data:
+            state = _extract_batch_state(job_data)
+            if on_status:
+                on_status(state or "PENDING", time.monotonic() - t0)
+
+            if state in _BATCH_TERMINAL_FAILURE_STATES:
+                err = job_data.get("error") or job_data.get("metadata", {})
+                raise RuntimeError(
+                    f"Gemini batch {batch_name} ended with {state}: {err}"
+                )
+
+            if state in _BATCH_SUCCESS_STATES or (
+                job_data.get("done") is True
+                and state not in _BATCH_TERMINAL_FAILURE_STATES
+            ):
+                if job_data.get("error"):
+                    raise RuntimeError(
+                        f"Gemini batch {batch_name} failed: {job_data['error']}"
+                    )
+                return job_data
+
+        from .base import _cancel_event
+
+        if _cancel_event:
+            if _cancel_event.wait(timeout=poll_interval):
+                raise KeyboardInterrupt("Translation cancelled by user")
+        else:
+            time.sleep(poll_interval)
+
+
+def parse_gemini_batch_responses(
+    job_data: dict[str, Any],
+    expected_keys: list[str],
+) -> dict[str, list[str] | None]:
+    """Parse completed Gemini batch responses into a key -> translations map.
+
+    Any item that errored or failed JSON/candidate parsing maps to None so
+    the caller can fall back to synchronous translation for that batch only.
+    """
+    items = _extract_inlined_responses(job_data)
+    results: dict[str, list[str] | None] = {k: None for k in expected_keys}
+
+    for idx, item in enumerate(items):
+        meta = item.get("metadata")
+        key = meta.get("key") if isinstance(meta, dict) else None
+        if not key and idx < len(expected_keys):
+            key = expected_keys[idx]
+        if not key or key not in results:
+            continue
+
+        if item.get("error"):
+            continue
+        resp_body = item.get("response")
+        if not isinstance(resp_body, dict):
+            continue
+        try:
+            results[key] = _parse_generate_response(resp_body)
+        except Exception:  # noqa: BLE001 - let caller retry this batch synchronously
+            results[key] = None
+
+    return results
 
 
 ENGINES["gemini"] = EngineConfig(

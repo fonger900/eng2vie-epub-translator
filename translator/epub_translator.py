@@ -43,11 +43,16 @@ from .html_translator import (
     _collect_translatable_attributes,
     _extract_text_with_emphasis,
     _get_translatable_nodes,
+    extract_html_batches,
     has_english_dialogue_tag,
     is_untranslated,
     translate_html,
 )
-from .toc import rebuild_toc_links, translate_toc_and_nav
+from .toc import (
+    collect_toc_and_nav_batches,
+    rebuild_toc_links,
+    translate_toc_and_nav,
+)
 
 console = Console()
 
@@ -239,6 +244,7 @@ def _print_book_info(
     jobs: list[dict[str, Any]],
     glossary: Glossary | None = None,
     extra_prompt: str = "",
+    batch: bool = False,
 ) -> None:
     """Print book summary metrics and estimated cost."""
     total_chars = sum(j["char_count"] for j in jobs)
@@ -247,9 +253,10 @@ def _print_book_info(
     pending_elems = [j["elem_count"] for j in jobs if not j["is_cached"]]
     total_pending = sum(pending_chapters)
 
+    mode = " (batch 50% off)" if batch else ""
     console.print(
         f"[bold]Book:[/bold] {total_items} items  "
-        f"[bold]Engine:[/bold] {engine}  "
+        f"[bold]Engine:[/bold] {engine}{mode}  "
         f"[bold]Threads:[/bold] {threads}"
     )
     console.print(
@@ -264,18 +271,21 @@ def _print_book_info(
 
         prompt_chars = len(build_prompt(glossary, extra_prompt))
         est = estimate_gemini_cost(
-            pending_chapters, prompt_chars=prompt_chars, elem_counts=pending_elems
+            pending_chapters,
+            prompt_chars=prompt_chars,
+            elem_counts=pending_elems,
+            batch=batch,
         )
         if est > 0:
             console.print(f"[bold]Est. cost:[/bold] ${est:.4f}")
         else:
             console.print("[bold]Est. cost:[/bold] [green]free[/green]")
 
-        # Warn about free tier RPM limits for lite models
+        # Warn about free tier RPM limits for lite models (not applicable in batch mode)
         import os
 
         model = os.environ.get("GEMINI_MODEL") or ""
-        if "lite" in model.lower():
+        if not batch and "lite" in model.lower():
             batch_count = sum(
                 max(1, (c + 10_000 - 1) // 10_000) for c in pending_chapters if c > 0
             )
@@ -342,12 +352,13 @@ def _print_results(
     cached_chars: int,
     failed: list[tuple[str, str]],
     untranslated: list[str] | None = None,
+    batch: bool = False,
 ) -> None:
     """Print final summary, cost, and failure details."""
     if engine == "gemini":
         from .engines.gemini import actual_gemini_cost, get_gemini_stats
 
-        cost = actual_gemini_cost()
+        cost = actual_gemini_cost(batch=batch)
         stats = get_gemini_stats()
         prompt_tok = stats["prompt_tokens"]
         output_tok = stats["output_tokens"]
@@ -480,6 +491,150 @@ def _print_results(
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 
+def _run_gemini_batch(
+    book: epub.EpubBook,
+    jobs: list[dict[str, Any]],
+    cache: dict[str, str],
+    input_path: str,
+    output_path: str,
+    cfg: EngineConfig,
+    *,
+    creativity: float | None = None,
+    glossary: Glossary | None = None,
+    extra_prompt: str = "",
+    fresh: bool = False,
+    no_wait: bool = False,
+    poll_interval: int = 30,
+) -> tuple[
+    bool,
+    list[str] | None,
+    list[list[str] | None] | None,
+    dict[str, list[list[str] | None]],
+]:
+    """Submit (or resume) a Gemini Batch API job and return pre-translated results.
+
+    Returns ``(should_exit, toc_result, nav_results, chapter_results)``.
+    When ``should_exit`` is True (e.g. ``no_wait=True`` or interrupted while
+    waiting), the caller should return without modifying the output EPUB.
+    """
+    from .engines.gemini import (
+        build_gemini_request_body,
+        parse_gemini_batch_responses,
+        submit_gemini_batch,
+        wait_for_gemini_batch,
+    )
+
+    uncached_toc, nav_name, nav_batches = collect_toc_and_nav_batches(
+        book, cache, cfg.char_limit, cfg.elem_limit
+    )
+    chapter_batch_counts: dict[str, int] = {}
+    planned_requests: list[tuple[str, list[str]]] = []
+
+    if uncached_toc:
+        planned_requests.append(("__toc__", uncached_toc))
+    if nav_name and nav_batches:
+        for i, batch_texts in enumerate(nav_batches):
+            planned_requests.append((f"__nav__:{i}", batch_texts))
+    for job in jobs:
+        if job["is_cached"]:
+            continue
+        ch_batches = extract_html_batches(
+            job["item"].get_content(), cfg.char_limit, cfg.elem_limit
+        )
+        chapter_batch_counts[job["name"]] = len(ch_batches)
+        for i, batch_texts in enumerate(ch_batches):
+            planned_requests.append((f"ch:{job['name']}:{i}", batch_texts))
+
+    if not planned_requests:
+        return False, None, None, {}
+
+    batch_state_path = Path(output_path + ".batch.json")
+    batch_name: str | None = None
+    expected_keys = [k for k, _ in planned_requests]
+
+    if batch_state_path.exists() and not fresh:
+        try:
+            saved = json.loads(batch_state_path.read_text(encoding="utf-8"))
+            if isinstance(saved, dict) and isinstance(saved.get("batch_name"), str):
+                batch_name = saved["batch_name"]
+                if isinstance(saved.get("keys"), list):
+                    expected_keys = [str(k) for k in saved["keys"]]
+                console.print(f"[cyan]Resuming Gemini batch:[/cyan] {batch_name}")
+        except (OSError, json.JSONDecodeError):
+            batch_name = None
+
+    if not batch_name:
+        requests_list = [
+            (
+                req_key,
+                build_gemini_request_body(
+                    texts,
+                    creativity=creativity,
+                    glossary=glossary,
+                    extra_prompt=extra_prompt,
+                ),
+            )
+            for req_key, texts in planned_requests
+        ]
+        batch_name = submit_gemini_batch(
+            requests_list,
+            display_name=Path(input_path).stem[:100] or "epub-translation",
+        )
+        batch_state_path.write_text(
+            json.dumps(
+                {"batch_name": batch_name, "keys": expected_keys},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        console.print(
+            f"[green]Submitted Gemini batch:[/green] {batch_name} "
+            f"({len(requests_list)} requests)"
+        )
+        if no_wait:
+            console.print(
+                "[dim]Re-run the same command without --no-wait to collect results.[/dim]"
+            )
+            return True, None, None, {}
+
+    last_state = ""
+
+    def on_status(state: str, elapsed: float) -> None:
+        nonlocal last_state
+        if state != last_state or int(elapsed) % (poll_interval * 4) < poll_interval:
+            console.print(f"[dim][Batch] {batch_name}: {state} ({elapsed:.0f}s)[/dim]")
+            last_state = state
+
+    try:
+        job_data = wait_for_gemini_batch(
+            batch_name, poll_interval=poll_interval, on_status=on_status
+        )
+    except KeyboardInterrupt:
+        console.print(
+            f"\n[yellow]Batch still running on Gemini:[/yellow] {batch_name}\n"
+            "[dim]Re-run the same command later to collect results.[/dim]"
+        )
+        return True, None, None, {}
+    except RuntimeError:
+        batch_state_path.unlink(missing_ok=True)
+        raise
+
+    parsed = parse_gemini_batch_responses(job_data, expected_keys)
+    batch_state_path.unlink(missing_ok=True)
+
+    pretranslated_toc = parsed.get("__toc__")
+    pretranslated_nav: list[list[str] | None] | None = (
+        [parsed.get(f"__nav__:{i}") for i in range(len(nav_batches))]
+        if nav_name and nav_batches
+        else None
+    )
+    chapter_results: dict[str, list[list[str] | None]] = {
+        name: [parsed.get(f"ch:{name}:{i}") for i in range(count)]
+        for name, count in chapter_batch_counts.items()
+    }
+    return False, pretranslated_toc, pretranslated_nav, chapter_results
+
+
 def translate_epub(
     input_path: str,
     output_path: str,
@@ -497,8 +652,16 @@ def translate_epub(
     chapter_timeout: int = 600,
     retranslate_items: set[int] | None = None,
     extra_prompt: str = "",
+    batch: bool = False,
+    no_wait: bool = False,
+    batch_poll_interval: int = 30,
 ) -> None:
     """Translate *input_path* from English to Vietnamese and write *output_path*."""
+    if batch and engine != "gemini":
+        raise ValueError("--batch is currently only supported with --engine gemini")
+    if no_wait and not batch:
+        raise ValueError("--no-wait requires --batch")
+
     set_verbose(verbose)
     reset_cancel_event()
 
@@ -580,7 +743,13 @@ def translate_epub(
     jobs = _scan_chapters(work_items, cache, fresh, retranslate_items)
     jobs.sort(key=lambda j: j["char_count"], reverse=True)
     _print_book_info(
-        len(items), engine, threads, jobs, glossary=glossary, extra_prompt=extra_prompt
+        len(items),
+        engine,
+        threads,
+        jobs,
+        glossary=glossary,
+        extra_prompt=extra_prompt,
+        batch=batch,
     )
 
     if dry_run:
@@ -631,6 +800,33 @@ def translate_epub(
     cached_chars = sum(j["char_count"] for j in jobs if j["is_cached"])
     if not _confirm_proceed(cached_chars, fresh):
         return
+
+    pretranslated_toc: list[str] | None = None
+    pretranslated_nav: list[list[str] | None] | None = None
+    pretranslated_chapters: dict[str, list[list[str] | None]] = {}
+    if batch:
+        effective_cfg = engine_cfg or ENGINES[engine]
+        (
+            should_exit,
+            pretranslated_toc,
+            pretranslated_nav,
+            pretranslated_chapters,
+        ) = _run_gemini_batch(
+            book,
+            jobs,
+            cache,
+            input_path,
+            output_path,
+            effective_cfg,
+            creativity=creativity,
+            glossary=glossary,
+            extra_prompt=extra_prompt,
+            fresh=fresh,
+            no_wait=no_wait,
+            poll_interval=batch_poll_interval,
+        )
+        if should_exit:
+            return
 
     # Reset structural tracking counters
     total_chars = 0
@@ -693,6 +889,7 @@ def translate_epub(
                 glossary=glossary,
                 extra_prompt=extra_prompt,
                 engine_config=engine_cfg,
+                pretranslated_batches=pretranslated_chapters.get(name),
             )
         except Exception as e:
             raise RuntimeError(f"{name}: {e}") from e
@@ -730,6 +927,8 @@ def translate_epub(
                     glossary=glossary,
                     extra_prompt=extra_prompt,
                     engine_config=engine_cfg,
+                    pretranslated_toc=pretranslated_toc,
+                    pretranslated_nav=pretranslated_nav,
                 )
                 _save_cache(cache_path, cache, input_path, epub_hash=epub_hash)
             except KeyboardInterrupt:
@@ -787,4 +986,5 @@ def translate_epub(
         cached_chars,
         failed,
         untranslated=untranslated,
+        batch=batch,
     )

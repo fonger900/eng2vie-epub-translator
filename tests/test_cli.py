@@ -70,3 +70,17 @@ class TestResolveEngine:
             monkeypatch.delenv(var, raising=False)
         with pytest.raises(RuntimeError, match="No translation API key found"):
             resolve_engine("auto")
+
+
+class TestBatchFlags:
+    def test_batch_auto_prefers_gemini_when_key_present(self, monkeypatch):
+        from unittest.mock import patch
+
+        monkeypatch.setenv("AZURE_TRANSLATOR_KEY", "az")
+        monkeypatch.setenv("GEMINI_API_KEY", "gm")
+        with patch("translator.cli.translate_epub") as mock_run:
+            main(["in.epub", "--batch", "--no-wait"])
+
+        assert mock_run.call_args.args[2] == "gemini"
+        assert mock_run.call_args.kwargs["batch"] is True
+        assert mock_run.call_args.kwargs["no_wait"] is True

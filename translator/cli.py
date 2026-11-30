@@ -157,6 +157,17 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Path to a text file with additional prompt instructions for this book (auto-detects .eng2vie-epub-translator/prompt.txt)",
     )
+    parser.add_argument(
+        "--batch",
+        "-b",
+        action="store_true",
+        help="Use Gemini Batch API (50%% discount, async turnaround — ideal for overnight runs)",
+    )
+    parser.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="With --batch, submit the Gemini batch job and exit immediately (re-run without --no-wait to collect)",
+    )
     args = parser.parse_args(argv)
 
     out = args.output or args.input.replace(".epub", "_vi.epub")
@@ -164,7 +175,11 @@ def main(argv: list[str] | None = None) -> int:
     only = _parse_item_range(args.items)
     retranslate = _parse_item_range(args.retranslate)
 
-    engine = resolve_engine(args.engine)
+    engine = (
+        "gemini"
+        if args.batch and args.engine == "auto" and os.environ.get("GEMINI_API_KEY")
+        else resolve_engine(args.engine)
+    )
 
     # Resolve extra prompt: explicit --prompt flag or auto-detect
     extra_prompt = ""
@@ -191,5 +206,7 @@ def main(argv: list[str] | None = None) -> int:
         chapter_timeout=args.chapter_timeout,
         extra_prompt=extra_prompt,
         retranslate_items=retranslate,
+        batch=args.batch,
+        no_wait=args.no_wait,
     )
     return 0

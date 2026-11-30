@@ -273,25 +273,15 @@ def _is_bad_translation(source: str, output: object) -> bool:
     return is_untranslated(source, output) or has_english_dialogue_tag(output)
 
 
-def translate_html(
-    html_bytes: bytes,
-    engine: str,
-    creativity: float | None = None,
-    progress_cb: ProgressCallback | None = None,
-    glossary: Glossary | None = None,
-    extra_prompt: str = "",
-    engine_config: EngineConfig | None = None,
-) -> tuple[bytes, int]:
-    """Translate all translatable text nodes in *html_bytes*.
-
-    Returns ``(translated_html_bytes, total_char_count)``.
-    """
-    cfg = engine_config or ENGINES[engine]
+def _prepare_html_batches(
+    html_bytes: bytes, char_limit: int, elem_limit: int
+) -> tuple[BeautifulSoup, list[Tag], list, list[list[str]], list[list], int]:
+    """Parse *html_bytes* and pack translatable nodes/attributes into batches."""
     soup = BeautifulSoup(html_bytes, "lxml-xml")
     nodes = _get_translatable_nodes(soup)
     attrs = _collect_translatable_attributes(soup, nodes)
     if not nodes and not attrs:
-        return html_bytes, 0
+        return soup, nodes, attrs, [], [], 0
 
     texts: list[str] = [_extract_text_with_emphasis(node) for node in nodes]
     attr_texts = [val for _, _, val in attrs]
@@ -302,7 +292,6 @@ def translate_html(
         ("attr", i) for i in range(len(attrs))
     ]
 
-    # ── Pre-compute batches ────────────────────────────────────────────────────
     batches: list[list[str]] = []
     source_batches: list[list] = []
     cur_batch: list[str] = []
@@ -311,7 +300,7 @@ def translate_html(
 
     for text, source in zip(all_texts, all_sources):
         if (
-            cur_len + len(text) > cfg.char_limit or len(cur_batch) >= cfg.elem_limit
+            cur_len + len(text) > char_limit or len(cur_batch) >= elem_limit
         ) and cur_batch:
             batches.append(cur_batch)
             source_batches.append(cur_sources)
@@ -323,6 +312,38 @@ def translate_html(
         batches.append(cur_batch)
         source_batches.append(cur_sources)
 
+    return soup, nodes, attrs, batches, source_batches, char_count
+
+
+def extract_html_batches(
+    html_bytes: bytes, char_limit: int, elem_limit: int
+) -> list[list[str]]:
+    """Return the exact text batches ``translate_html`` produces for *html_bytes*."""
+    _, _, _, batches, _, _ = _prepare_html_batches(html_bytes, char_limit, elem_limit)
+    return batches
+
+
+def translate_html(
+    html_bytes: bytes,
+    engine: str,
+    creativity: float | None = None,
+    progress_cb: ProgressCallback | None = None,
+    glossary: Glossary | None = None,
+    extra_prompt: str = "",
+    engine_config: EngineConfig | None = None,
+    pretranslated_batches: list[list[str] | None] | None = None,
+) -> tuple[bytes, int]:
+    """Translate all translatable text nodes in *html_bytes*.
+
+    Returns ``(translated_html_bytes, total_char_count)``.
+    """
+    cfg = engine_config or ENGINES[engine]
+    soup, nodes, attrs, batches, source_batches, char_count = _prepare_html_batches(
+        html_bytes, cfg.char_limit, cfg.elem_limit
+    )
+    if not nodes and not attrs:
+        return html_bytes, 0
+
     total_batches = len(batches)
 
     # ── Translate each batch ──────────────────────────────────────────────────
@@ -330,13 +351,18 @@ def translate_html(
         batch_texts: list[str],
         _retried: bool = False,
         _quality_retried: bool = False,
+        initial_result: list[str] | None = None,
     ) -> list[str]:
         try:
-            result = cfg.translate(
-                batch_texts,
-                creativity=creativity,
-                glossary=glossary,
-                extra_prompt=extra_prompt,
+            result = (
+                initial_result
+                if initial_result is not None
+                else cfg.translate(
+                    batch_texts,
+                    creativity=creativity,
+                    glossary=glossary,
+                    extra_prompt=extra_prompt,
+                )
             )
             if len(result) == len(batch_texts):
                 untranslated = [
@@ -379,7 +405,12 @@ def translate_html(
     for i, (batch, src_batch) in enumerate(zip(batches, source_batches)):
         if total_batches > 1:
             set_current_chapter_info(f"batch {i + 1}/{total_batches}")
-        translated = translate_batch(batch)
+        initial = (
+            pretranslated_batches[i]
+            if pretranslated_batches and i < len(pretranslated_batches)
+            else None
+        )
+        translated = translate_batch(batch, initial_result=initial)
         translated_all.extend(translated)
         translated_sources.extend(src_batch)
         if progress_cb:

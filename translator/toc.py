@@ -9,24 +9,12 @@ from ebooklib import epub
 
 from .config import Glossary
 from .engines.base import ENGINES, EngineConfig
-from .html_translator import translate_html
+from .html_translator import extract_html_batches, translate_html
 
 _TOC_KEY = "__toc__"
 
 
-def translate_toc_and_nav(
-    book: epub.EpubBook,
-    engine: str,
-    cache: dict[str, str],
-    creativity: float | None = None,
-    glossary: Glossary | None = None,
-    extra_prompt: str = "",
-    engine_config: EngineConfig | None = None,
-) -> None:
-    """Translate TOC link titles and the EPUB nav document in-place.
-
-    Uses *cache* to avoid re-translating the TOC on subsequent runs.
-    """
+def _collect_toc_links(book: epub.EpubBook) -> tuple[list[str], list[epub.Link]]:
     titles: list[str] = []
     links: list[epub.Link] = []
 
@@ -39,6 +27,70 @@ def translate_toc_and_nav(
                 walk_links(link.content)  # type: ignore[arg-type]
 
     walk_links(book.toc or [])
+    return titles, links
+
+
+def _prepared_nav_bytes(item: epub.EpubItem) -> bytes:
+    soup = BeautifulSoup(item.get_content(), "xml")
+    for anchor in soup.find_all("a"):
+        text = anchor.get_text(strip=True)
+        if text:
+            anchor.string = text
+    return soup.encode("utf-8")
+
+
+def collect_toc_and_nav_batches(
+    book: epub.EpubBook,
+    cache: dict[str, str],
+    char_limit: int,
+    elem_limit: int,
+) -> tuple[list[str] | None, str | None, list[list[str]]]:
+    """Return uncached (toc_titles, nav_name, nav_batches) for batch submission."""
+    titles, _ = _collect_toc_links(book)
+    uncached_titles: list[str] | None = None
+    if titles:
+        cached = cache.get(_TOC_KEY)
+        valid_cache = False
+        if cached:
+            try:
+                valid_cache = len(json.loads(cached)) == len(titles)
+            except (json.JSONDecodeError, TypeError):
+                pass
+        if not valid_cache:
+            uncached_titles = titles
+
+    nav_name: str | None = None
+    nav_batches: list[list[str]] = []
+    for item in book.get_items():
+        if not isinstance(item, epub.EpubNav):
+            continue
+        name = item.get_name()
+        if name not in cache:
+            nav_name = name
+            nav_batches = extract_html_batches(
+                _prepared_nav_bytes(item), char_limit, elem_limit
+            )
+        break
+
+    return uncached_titles, nav_name, nav_batches
+
+
+def translate_toc_and_nav(
+    book: epub.EpubBook,
+    engine: str,
+    cache: dict[str, str],
+    creativity: float | None = None,
+    glossary: Glossary | None = None,
+    extra_prompt: str = "",
+    engine_config: EngineConfig | None = None,
+    pretranslated_toc: list[str] | None = None,
+    pretranslated_nav: list[list[str] | None] | None = None,
+) -> None:
+    """Translate TOC link titles and the EPUB nav document in-place.
+
+    Uses *cache* to avoid re-translating the TOC on subsequent runs.
+    """
+    titles, links = _collect_toc_links(book)
 
     if titles:
         cached = cache.get(_TOC_KEY)
@@ -52,14 +104,21 @@ def translate_toc_and_nav(
             except (json.JSONDecodeError, TypeError):
                 pass
 
-        if titles:  # Not cached — translate via API
-            cfg = engine_config or ENGINES[engine]
-            translated_titles = cfg.translate(
-                titles,
-                creativity=creativity,
-                glossary=glossary,
-                extra_prompt=extra_prompt,
-            )
+        if titles:  # Not cached — use pretranslated batch if valid, else API
+            if (
+                pretranslated_toc is not None
+                and len(pretranslated_toc) == len(titles)
+                and all(isinstance(t, str) and t.strip() for t in pretranslated_toc)
+            ):
+                translated_titles = pretranslated_toc
+            else:
+                cfg = engine_config or ENGINES[engine]
+                translated_titles = cfg.translate(
+                    titles,
+                    creativity=creativity,
+                    glossary=glossary,
+                    extra_prompt=extra_prompt,
+                )
             cache[_TOC_KEY] = json.dumps(translated_titles, ensure_ascii=False)
             for link, translated in zip(links, translated_titles):
                 link.title = translated
@@ -71,19 +130,14 @@ def translate_toc_and_nav(
         if nav_name in cache:
             item.set_content(cache[nav_name].encode("utf-8"))
             break
-        soup = BeautifulSoup(item.get_content(), "xml")
-        # Flatten anchor text to plain strings before HTML translation
-        for anchor in soup.find_all("a"):
-            text = anchor.get_text(strip=True)
-            if text:
-                anchor.string = text
         translated_html, _ = translate_html(
-            soup.encode("utf-8"),
+            _prepared_nav_bytes(item),
             engine,
             creativity=creativity,
             glossary=glossary,
             extra_prompt=extra_prompt,
             engine_config=engine_config,
+            pretranslated_batches=pretranslated_nav,
         )
         cache[nav_name] = translated_html.decode("utf-8")
         item.set_content(translated_html)
