@@ -404,7 +404,7 @@ def translate_html(
     translated_sources: list = []
     for i, (batch, src_batch) in enumerate(zip(batches, source_batches)):
         if total_batches > 1:
-            set_current_chapter_info(f"batch {i + 1}/{total_batches}")
+            set_current_chapter_info(f"part {i + 1}/{total_batches}")
         initial = (
             pretranslated_batches[i]
             if pretranslated_batches and i < len(pretranslated_batches)

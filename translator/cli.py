@@ -161,12 +161,15 @@ def main(argv: list[str] | None = None) -> int:
         "--batch",
         "-b",
         action="store_true",
-        help="Use Gemini Batch API (50%% discount, async turnaround — ideal for overnight runs)",
+        help="Explicitly opt in to the async Batch API for Gemini or OpenRouter "
+        "(50%% discount, async turnaround — ideal for overnight runs). "
+        "Without this flag, requests stay synchronous.",
     )
     parser.add_argument(
         "--no-wait",
         action="store_true",
-        help="With --batch, submit the Gemini batch job and exit immediately (re-run without --no-wait to collect)",
+        help="With --batch, submit the batch job and exit immediately "
+        "(re-run without --no-wait to collect results)",
     )
     args = parser.parse_args(argv)
 
@@ -175,11 +178,12 @@ def main(argv: list[str] | None = None) -> int:
     only = _parse_item_range(args.items)
     retranslate = _parse_item_range(args.retranslate)
 
-    engine = (
-        "gemini"
-        if args.batch and args.engine == "auto" and os.environ.get("GEMINI_API_KEY")
-        else resolve_engine(args.engine)
-    )
+    if args.batch and args.engine == "auto" and os.environ.get("GEMINI_API_KEY"):
+        engine = "gemini"
+    elif args.batch and args.engine == "auto" and os.environ.get("OPENROUTER_API_KEY"):
+        engine = "openrouter"
+    else:
+        engine = resolve_engine(args.engine)
 
     # Resolve extra prompt: explicit --prompt flag or auto-detect
     extra_prompt = ""

@@ -101,7 +101,7 @@ Glossary auto-detection:
   - Writes per-chapter cache to `.cache.json` after each chapter
 - On completion: writes EPUB, repacks ZIP, cache persists for future runs
 - `--fresh` flag ignores cache, translates everything from scratch
-- `--batch` (`-b`) / `--no-wait` submits uncached Gemini requests via the async `batchGenerateContent` endpoint (50% off), saves job state in `{output}.batch.json` for morning resume, and falls back synchronously for any individual failed/rejected batch
+- `--batch` (`-b`) / `--no-wait` submits uncached requests via the async Batch API for Gemini (`batchGenerateContent`) or OpenRouter (`/batches`) at ~50% off, saves job state in `{output}.batch.json` for morning resume, and falls back synchronously for any individual failed/rejected batch
 - Collects failures and reports them at end with quota troubleshooting tips
 - Partial output is still written on failure
 

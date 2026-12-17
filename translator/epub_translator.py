@@ -6,7 +6,6 @@ import hashlib
 import io
 import json
 import os
-import signal
 import sys
 import threading
 import zipfile
@@ -491,7 +490,7 @@ def _print_results(
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 
-def _run_gemini_batch(
+def _run_batch(
     book: epub.EpubBook,
     jobs: list[dict[str, Any]],
     cache: dict[str, str],
@@ -511,18 +510,28 @@ def _run_gemini_batch(
     list[list[str] | None] | None,
     dict[str, list[list[str] | None]],
 ]:
-    """Submit (or resume) a Gemini Batch API job and return pre-translated results.
+    """Submit (or resume) a Gemini or OpenRouter Batch API job.
 
     Returns ``(should_exit, toc_result, nav_results, chapter_results)``.
     When ``should_exit`` is True (e.g. ``no_wait=True`` or interrupted while
     waiting), the caller should return without modifying the output EPUB.
     """
-    from .engines.gemini import (
-        build_gemini_request_body,
-        parse_gemini_batch_responses,
-        submit_gemini_batch,
-        wait_for_gemini_batch,
-    )
+    if cfg.name == "openrouter":
+        from .engines import openrouter as batch_engine
+
+        engine_label = "OpenRouter"
+        build_request_body = batch_engine.build_openrouter_request_body
+        parse_results = batch_engine.parse_openrouter_batch_results
+        submit_batch = batch_engine.submit_openrouter_batch
+        wait_batch = batch_engine.wait_for_openrouter_batch
+    else:
+        from .engines import gemini as batch_engine
+
+        engine_label = "Gemini"
+        build_request_body = batch_engine.build_gemini_request_body
+        parse_results = batch_engine.parse_gemini_batch_responses
+        submit_batch = batch_engine.submit_gemini_batch
+        wait_batch = batch_engine.wait_for_gemini_batch
 
     uncached_toc, nav_name, nav_batches = collect_toc_and_nav_batches(
         book, cache, cfg.char_limit, cfg.elem_limit
@@ -559,7 +568,9 @@ def _run_gemini_batch(
                 batch_name = saved["batch_name"]
                 if isinstance(saved.get("keys"), list):
                     expected_keys = [str(k) for k in saved["keys"]]
-                console.print(f"[cyan]Resuming Gemini batch:[/cyan] {batch_name}")
+                console.print(
+                    f"[cyan]Resuming {engine_label} batch:[/cyan] {batch_name}"
+                )
         except (OSError, json.JSONDecodeError):
             batch_name = None
 
@@ -567,7 +578,7 @@ def _run_gemini_batch(
         requests_list = [
             (
                 req_key,
-                build_gemini_request_body(
+                build_request_body(
                     texts,
                     creativity=creativity,
                     glossary=glossary,
@@ -576,10 +587,13 @@ def _run_gemini_batch(
             )
             for req_key, texts in planned_requests
         ]
-        batch_name = submit_gemini_batch(
-            requests_list,
-            display_name=Path(input_path).stem[:100] or "epub-translation",
-        )
+        if engine_label == "Gemini":
+            batch_name = submit_batch(
+                requests_list,
+                display_name=Path(input_path).stem[:100] or "epub-translation",
+            )
+        else:
+            batch_name = submit_batch(requests_list)
         batch_state_path.write_text(
             json.dumps(
                 {"batch_name": batch_name, "keys": expected_keys},
@@ -588,7 +602,7 @@ def _run_gemini_batch(
             encoding="utf-8",
         )
         console.print(
-            f"[green]Submitted Gemini batch:[/green] {batch_name} "
+            f"[green]Submitted {engine_label} batch:[/green] {batch_name} "
             f"({len(requests_list)} requests)"
         )
         if no_wait:
@@ -606,12 +620,12 @@ def _run_gemini_batch(
             last_state = state
 
     try:
-        job_data = wait_for_gemini_batch(
+        job_data = wait_batch(
             batch_name, poll_interval=poll_interval, on_status=on_status
         )
     except KeyboardInterrupt:
         console.print(
-            f"\n[yellow]Batch still running on Gemini:[/yellow] {batch_name}\n"
+            f"\n[yellow]Batch still running on {engine_label}:[/yellow] {batch_name}\n"
             "[dim]Re-run the same command later to collect results.[/dim]"
         )
         return True, None, None, {}
@@ -619,7 +633,7 @@ def _run_gemini_batch(
         batch_state_path.unlink(missing_ok=True)
         raise
 
-    parsed = parse_gemini_batch_responses(job_data, expected_keys)
+    parsed = parse_results(job_data, expected_keys)
     batch_state_path.unlink(missing_ok=True)
 
     pretranslated_toc = parsed.get("__toc__")
@@ -657,8 +671,10 @@ def translate_epub(
     batch_poll_interval: int = 30,
 ) -> None:
     """Translate *input_path* from English to Vietnamese and write *output_path*."""
-    if batch and engine != "gemini":
-        raise ValueError("--batch is currently only supported with --engine gemini")
+    if batch and engine not in ("gemini", "openrouter"):
+        raise ValueError(
+            "--batch is only supported with --engine gemini or --engine openrouter"
+        )
     if no_wait and not batch:
         raise ValueError("--no-wait requires --batch")
 
@@ -811,7 +827,7 @@ def translate_epub(
             pretranslated_toc,
             pretranslated_nav,
             pretranslated_chapters,
-        ) = _run_gemini_batch(
+        ) = _run_batch(
             book,
             jobs,
             cache,
@@ -964,9 +980,6 @@ def translate_epub(
     except KeyboardInterrupt:
         console.print("\n[yellow]Cancelled by user[/yellow]")
         request_cancel()
-        # Suppress subsequent Ctrl+C during cleanup to prevent
-        # ThreadPoolExecutor atexit traceback on shutdown.
-        signal.signal(signal.SIGINT, lambda *_: None)
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)
         console.print("[dim]Saving partial progress...[/dim]")

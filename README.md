@@ -99,11 +99,16 @@ eng2vie-epub-translator book.epub --fresh
 # Dry-run: validate glossary, count chars, estimate cost, scan glossary matches
 eng2vie-epub-translator book.epub --dry-run
 
-# Gemini Batch API (50% cheaper, async turnaround — ideal for overnight runs)
+# Batch API is opt-in (50% cheaper, async turnaround — ideal for overnight runs)
+# Without --batch, requests stay synchronous.
+# OpenRouter batch requires a model with a batch variant (e.g. google/gemini-3.5-flash-lite).
 eng2vie-epub-translator book.epub -e gemini --batch
+eng2vie-epub-translator book.epub -e openrouter --batch
 # Or submit at night and exit immediately, then collect in the morning:
 eng2vie-epub-translator book.epub -e gemini --batch --no-wait
 eng2vie-epub-translator book.epub -e gemini --batch
+eng2vie-epub-translator book.epub -e openrouter --batch --no-wait
+eng2vie-epub-translator book.epub -e openrouter --batch
 
 # Override API rate limit (paid tier)
 eng2vie-epub-translator book.epub --rpm 60
