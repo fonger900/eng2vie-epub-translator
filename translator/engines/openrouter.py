@@ -32,6 +32,7 @@ DEFAULT_OPENROUTER_CREATIVITY = 0.4
 _DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 _DEFAULT_MODEL = "google/gemini-3.5-flash-lite"
 _DEFAULT_MAX_TOKENS = 8192
+_MIN_MAX_TOKENS = 1024
 _DEFAULT_REASONING = "minimal"
 _VALID_REASONING = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 _BATCH_TERMINAL_FAILURE_STATES = {"failed", "expired", "cancelled"}
@@ -90,6 +91,13 @@ def _auth_headers() -> dict[str, str]:
     return headers
 
 
+def _request_max_tokens(texts: list[str]) -> int:
+    """Size max_tokens to the batch so provider cost estimates stay realistic."""
+    cap = int(os.environ.get("OPENROUTER_MAX_TOKENS", _DEFAULT_MAX_TOKENS))
+    needed = int(sum(len(t) for t in texts) / 1.3) + 16 * len(texts) + 64
+    return min(cap, max(_MIN_MAX_TOKENS, needed))
+
+
 def build_openrouter_request_body(
     texts: list[str],
     creativity: float | None = None,
@@ -110,7 +118,7 @@ def build_openrouter_request_body(
         "temperature": (
             DEFAULT_OPENROUTER_CREATIVITY if creativity is None else creativity
         ),
-        "max_tokens": int(os.environ.get("OPENROUTER_MAX_TOKENS", _DEFAULT_MAX_TOKENS)),
+        "max_tokens": _request_max_tokens(texts),
         "response_format": {"type": "json_object"},
     }
     if reasoning := _reasoning_config():

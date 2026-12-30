@@ -65,6 +65,24 @@ class TestOpenRouterBatchClient:
         assert body["response_format"] == {"type": "json_object"}
         assert '"texts": ["Hello"]' in body["messages"][0]["content"]
 
+    def test_request_body_sizes_max_tokens_to_batch(self, clean_env, monkeypatch):
+        monkeypatch.setenv("OPENROUTER_MAX_TOKENS", "8192")
+
+        small = openrouter.build_openrouter_request_body(["Hello"])
+        medium = openrouter.build_openrouter_request_body(["x" * 10_000])
+        huge = openrouter.build_openrouter_request_body(["x" * 20_000])
+
+        assert small["max_tokens"] == openrouter._MIN_MAX_TOKENS
+        assert small["max_tokens"] < medium["max_tokens"] < huge["max_tokens"]
+        assert huge["max_tokens"] == 8192
+
+    def test_request_body_respects_max_tokens_cap(self, clean_env, monkeypatch):
+        monkeypatch.setenv("OPENROUTER_MAX_TOKENS", "2048")
+
+        body = openrouter.build_openrouter_request_body(["x" * 10_000])
+
+        assert body["max_tokens"] == 2048
+
     def test_submit_batch_builds_expected_payload(self, clean_env, monkeypatch):
         monkeypatch.setenv("OPENROUTER_MODEL", "google/gemini-3.5-flash-lite:batch")
         resp = Mock()
